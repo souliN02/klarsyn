@@ -272,6 +272,14 @@ fn the_index_of_a_busy_drive_is_complete() {
     see_every_folder().unwrap();
     let mut mess = Mess::new(PathBuf::from(format!(r"\\?\{name}\")));
 
+    let log_info = |when: &str| {
+        let said = system("fsutil.exe", &["usn", "queryjournal", name]);
+        println!(
+            "LOG {when}: {}",
+            String::from_utf8_lossy(&said.stdout).replace("\r\n", " | ")
+        );
+    };
+    log_info("after format");
     println!("-- Files made just before the scan");
     (0..4_000).for_each(|_| mess.change());
     let drive = Drive::new(name, &saved).unwrap();
@@ -279,6 +287,7 @@ fn the_index_of_a_busy_drive_is_complete() {
     println!("With the log it is {} names", drive.index().len());
     passes(&drive, &mut log);
 
+    log_info("after first scan");
     println!("-- 10,000 changes, with new scans in the middle of them");
     let mut scanned = Vec::new();
     thread::scope(|scope| {
@@ -297,6 +306,10 @@ fn the_index_of_a_busy_drive_is_complete() {
             }
         }
     });
+    log_info("after 10,000 changes");
+    for (_, log) in &scanned {
+        println!("LOG scanned at {:#x}", log.next_usn());
+    }
     passes(&drive, &mut log);
     scanned
         .iter_mut()
