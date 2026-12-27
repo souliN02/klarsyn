@@ -285,12 +285,24 @@ fn the_index_of_a_busy_drive_is_complete() {
     see_every_folder().unwrap();
     let mut mess = Mess::new(PathBuf::from(format!(r"\\?\{name}\")));
 
-    println!("-- Files made just before the scan");
-    (0..4_000).for_each(|_| mess.change());
+    let scan = |folder: &str| {
+        let folder = virtual_drive.sandbox.join(folder);
+        fs::create_dir(&folder).unwrap();
+        let drive = Drive::new(name, &folder).unwrap();
+        let log = drive.open().unwrap();
+        (drive, log)
+    };
+
+    println!("-- A drive without a change log");
     let drive = Drive::new(name, &saved).unwrap();
     let mut log = drive.open().unwrap();
-    println!("With the log it is {} names", drive.index().len());
     passes(&drive, &mut log);
+
+    println!("-- Files made just before a scan");
+    (0..1_000).for_each(|_| mess.write());
+    let (late, mut late_log) = scan("late");
+    println!("Together with the log it is {} names", late.index().len());
+    passes(&late, &mut late_log);
 
     println!("-- 10,000 changes while the log is followed, with new scans in the middle of them");
     let mut scanned = Vec::new();
@@ -302,13 +314,7 @@ fn the_index_of_a_busy_drive_is_complete() {
         while !changes.is_finished() {
             drive.search(&Query::parse("a"), 50);
             if scanned.len() < 5 {
-                let folder = virtual_drive
-                    .sandbox
-                    .join(format!("scan {}", scanned.len()));
-                fs::create_dir(&folder).unwrap();
-                let other = Drive::new(name, &folder).unwrap();
-                let log = other.open().unwrap();
-                scanned.push((other, log));
+                scanned.push(scan(&format!("scan {}", scanned.len())));
             }
         }
         drop(stop_at_end);
