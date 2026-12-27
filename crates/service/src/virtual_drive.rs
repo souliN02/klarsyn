@@ -208,10 +208,12 @@ impl Mess {
                     self.files.retain(|file| *file != path);
                 }
             }
-            // Rare, because it takes everything in the folder along
-            95 if self.below(4) == 0 => {
+            95 => {
                 let path = self.any(|mess| &mess.folders);
-                if path != self.folders[0] && fs::remove_dir_all(&path).is_ok() {
+                let inside = self.files.iter().filter(|file| file.starts_with(&path));
+                // Never a large part of the drive, or too little is left to compare
+                let small = path != self.folders[0] && inside.count() < 50;
+                if small && fs::remove_dir_all(&path).is_ok() {
                     self.files.retain(|file| !file.starts_with(&path));
                     self.folders.retain(|folder| !folder.starts_with(&path));
                 }
