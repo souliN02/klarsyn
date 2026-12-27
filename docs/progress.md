@@ -45,6 +45,8 @@
 | Catching up after the restart | 30,291 changes in 0.16 s |
 | Memory | 204 MB while it follows the drive, which is 97 MB for a million names. Section 14 allows 100. At most 274 MB while loading, and 460 MB in the run with the scan and the audit |
 
+Bekir tried the console on 28 December. A new file was there in the next search, `in:` with a folder's name found only what is in it, and `*.pdf` had the newest files first.
+
 The names that phase 0 couldn't explain are in folders that are closed to a normal user. With the right to make backups, the audit lists every one of them.
 
 ### For phase 2
@@ -53,7 +55,6 @@ The names that phase 0 couldn't explain are in folders that are closed to a norm
 - The console follows only `C:`. The service must do it for every internal NTFS drive.
 - The service is ready to say how complete the index is (`State` in `drive.rs`). The window must show it.
 - One letter takes 83 ms. On a copy of the names it was 23 to 41 ms, without reading changed sizes and dates again. If typing feels slow, look there first.
-- Not tried by hand yet: a new file that shows up in the console straight away. The test in CI does follow new files.
 
 ## Phase 0
 
