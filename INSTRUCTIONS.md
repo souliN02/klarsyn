@@ -327,6 +327,8 @@ A prototype of this design searched 1.5 million names on two CPU cores in 1 to 9
 2. Ordinary folders: name starts with it, then a word in the name starts with it, then anywhere.
 3. System and app folders, sorted the same way. At the top of a drive: `Windows`, `Program Files`, `Program Files (x86)`, `ProgramData` and the Recycle Bin (`$Recycle.Bin`). Anywhere: `AppData`, `node_modules`, `.git`, `target`.
 
+A word starts with a letter or a digit. So for `*.pdf` only the date counts, and `Budget (1).pdf` doesn't come before `Budget.pdf`.
+
 Newest first within each step. Group 3 gets its own heading with the number of files in it. Nothing is ever left out of the count.
 
 ### While typing

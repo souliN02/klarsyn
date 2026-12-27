@@ -251,6 +251,13 @@ fn the_order_of_the_results() {
     let last: Vec<bool> = all.rows.iter().map(|row| row.in_system_folder).collect();
     assert_eq!(last, [vec![false; 9], vec![true; 2]].concat());
 
+    // ".pdf" doesn't start a word, also not after a bracket, so only the date counts
+    let index = drive(&["a (1).pdf", "b.pdf", ".pdf notes.txt", "c (2).pdf", "d.PDF"]);
+    let newest = ["d.PDF", "c (2).pdf", "b.pdf", "a (1).pdf"];
+    finds_in_order(&index, "*.pdf not:notes", &newest);
+    finds_in_order(&index, ".pdf not:notes", &newest);
+    finds_in_order(&index, ".pdf", &[&[".pdf notes.txt"], &newest[..]].concat());
+
     // A later word can start with it, and so can only a plain-letter spelling
     let index = drive(&[
         "husbudget budget.csv",
