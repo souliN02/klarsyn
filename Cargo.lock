@@ -1615,7 +1615,9 @@ dependencies = [
 name = "klarsyn-service"
 version = "0.1.0"
 dependencies = [
+ "klarsyn-core",
  "ntfs-reader",
+ "rayon",
  "thiserror 2.0.24",
  "windows 0.101.0",
 ]
