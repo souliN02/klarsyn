@@ -1,11 +1,11 @@
 # Progress
 
-**Now:** phase 1 is built and waits in pull request #2 for the three checks on Bekir's laptop, see "Done when" below. Phase 2 is next, in a new session, after the merge.
+**Now:** phase 1 is done and waits in pull request #2. Phase 2 is next, in a new session, after the merge.
 
 | Phase | State |
 |---|---|
 | 0 Project and two risk checks | Done |
-| 1 A name index you can trust | Checks on the laptop left |
+| 1 A name index you can trust | Done |
 | 2 The search window | |
 | 3 Browsing | |
 | 4 Tabs and two panes | |
@@ -29,7 +29,7 @@
 | Line | State |
 |---|---|
 | Every row in the section 6 table passes, and so do the random tests | Yes, `cargo test -p klarsyn-core`. The random test also ran 24,000 random drives with 288,000 queries once, and it caught all eight mistakes that were put in the code on purpose |
-| `audit C:` finds nothing missing and nothing extra, right after a scan and after a restart | Right after a scan: yes, on 27 December 2026. 2,205,138 names compared, 0 missing, 0 extra, and every folder could be opened. After a restart: |
+| `audit C:` finds nothing missing and nothing extra, right after a scan and after a restart | Yes. Right after a scan on 27 December 2026: 2,205,138 names compared, 0 missing, 0 extra, and every folder could be opened. After a restart on 28 December: 2,204,979 names, 0 missing, 0 extra. That time the console had been closed without saving, so the saved index was almost an hour and a half old |
 | The virtual drive test is green in CI | Yes, with 10,000 changes while the log is followed, five scans in the middle of them, a restart, and a log that is thrown away |
 | Queries of two letters or more take under 30 ms on the real index | Yes, 2 to 8 ms for names and 17 ms for part of a path, see `docs/benchmarks.md`. On a copy of the names that a normal user can see, all 1,521 pairs of letters, digits, `.`, `_` and `-` stayed under 30 ms, and the slowest took about 12 ms |
 
@@ -41,14 +41,19 @@
 | Reading the whole change log after it | 376,548 changes in 1.2 s |
 | Saving the index | 173 MB in 0.2 s |
 | Listing every folder for the audit, on all cores | 19 s |
-| Loading the saved index | 2,205,151 names in 0.25 s |
+| Loading the saved index | 2,205,151 names in 0.25 s, and in 0.43 s just after a restart |
+| Catching up after the restart | 30,291 changes in 0.16 s |
 | Memory | 204 MB while it follows the drive, which is 97 MB for a million names. Section 14 allows 100. At most 274 MB while loading, and 460 MB in the run with the scan and the audit |
+
+The names that phase 0 couldn't explain are in folders that are closed to a normal user. With the right to make backups, the audit lists every one of them.
 
 ### For phase 2
 
 - `Dokumenter` must find `Documents` (section 6). The app does that, so it isn't there yet.
 - The console follows only `C:`. The service must do it for every internal NTFS drive.
 - The service is ready to say how complete the index is (`State` in `drive.rs`). The window must show it.
+- One letter takes 83 ms. On a copy of the names it was 23 to 41 ms, without reading changed sizes and dates again. If typing feels slow, look there first.
+- Not tried by hand yet: a new file that shows up in the console straight away. The test in CI does follow new files.
 
 ## Phase 0
 
