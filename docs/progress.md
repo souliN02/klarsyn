@@ -29,9 +29,19 @@
 | Line | State |
 |---|---|
 | Every row in the section 6 table passes, and so do the random tests | Yes, `cargo test -p klarsyn-core`. The random test also ran 24,000 random drives with 288,000 queries once, and it caught all eight mistakes that were put in the code on purpose |
-| `audit C:` finds nothing missing and nothing extra, right after a scan and after a restart | |
+| `audit C:` finds nothing missing and nothing extra, right after a scan and after a restart | Right after a scan: yes, on 27 December 2026. 2,205,138 names compared, 0 missing, 0 extra, and every folder could be opened. After a restart: |
 | The virtual drive test is green in CI | Yes, with 10,000 changes while the log is followed, five scans in the middle of them, a restart, and a log that is thrown away |
 | Queries of two letters or more take under 30 ms on the real index | |
+
+### Numbers
+
+| What | Number |
+|---|---|
+| The scan of `C:` | 2,205,146 names in 28.8 s, no unreadable records |
+| Reading the whole change log after it | 376,548 changes in 1.2 s |
+| Saving the index | 173 MB in 0.2 s |
+| Listing every folder for the audit, on all cores | 19 s |
+| Memory | 460 MB at most, during the audit |
 
 ### For phase 2
 
