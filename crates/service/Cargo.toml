@@ -1,0 +1,15 @@
+[package]
+name = "klarsyn-service"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ntfs-reader = "0.6"
+thiserror = "2"
+windows = { version = "0.101", features = ["Win32_System_ProcessStatus", "Win32_System_Threading"] }
+
+[lints]
+workspace = true

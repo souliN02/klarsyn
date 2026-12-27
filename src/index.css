@@ -1,0 +1,79 @@
+@import "tailwindcss" source("./");
+
+:root {
+  color-scheme: light;
+  --ink: #0f1f1b;
+  --ink-2: #40524d;
+  --accent: #07604c;
+  --on-accent: #ffffff;
+  --danger: #a11e17;
+  --folder: #1f8f74;
+  --body-tint: rgb(214 230 225 / 0.35);
+  --sheet: rgb(255 255 255 / 0.84);
+  --glass: rgb(255 255 255 / 0.6);
+  --edge: rgb(8 88 70 / 0.2);
+  --shine: rgb(255 255 255 / 0.85);
+  --row-hover: rgb(8 88 70 / 0.06);
+  --row-on: rgb(7 96 76 / 0.14);
+  --mark: #ffe27a;
+  --mark-ink: #2b2200;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --ink: #edf6f3;
+  --ink-2: #afc1bc;
+  --accent: #6fe3c4;
+  --on-accent: #06251d;
+  --danger: #ffa094;
+  --folder: #4cc7a6;
+  --body-tint: rgb(8 18 16 / 0.45);
+  --sheet: rgb(14 22 20 / 0.82);
+  --glass: rgb(28 40 38 / 0.68);
+  --edge: rgb(150 240 214 / 0.22);
+  --shine: rgb(255 255 255 / 0.16);
+  --row-hover: rgb(150 240 214 / 0.07);
+  --row-on: rgb(111 227 196 / 0.18);
+  --mark: #f2c94c;
+  --mark-ink: #2b2200;
+}
+
+/* Windows' "Transparency effects" is off. Use the same values when our own glass setting is off */
+@media (prefers-reduced-transparency: reduce) {
+  :root {
+    --body-tint: #eef3f1;
+    --sheet: #ffffff;
+    --glass: #ffffff;
+  }
+  :root[data-theme="dark"] {
+    --body-tint: #121b19;
+    --sheet: #0e1614;
+    --glass: #1c2826;
+  }
+}
+
+@theme inline {
+  /* Removes Tailwind's own colours, so only ours can be used */
+  --color-*: initial;
+  --color-ink: var(--ink);
+  --color-ink-2: var(--ink-2);
+  --color-accent: var(--accent);
+  --color-on-accent: var(--on-accent);
+  --color-danger: var(--danger);
+  --color-folder: var(--folder);
+  --color-body-tint: var(--body-tint);
+  --color-sheet: var(--sheet);
+  --color-glass: var(--glass);
+  --color-edge: var(--edge);
+  --color-shine: var(--shine);
+  --color-row-hover: var(--row-hover);
+  --color-row-on: var(--row-on);
+  --color-mark: var(--mark);
+  --color-mark-ink: var(--mark-ink);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}

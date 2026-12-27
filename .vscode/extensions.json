@@ -1,0 +1,10 @@
+{
+  "recommendations": [
+    "rust-lang.rust-analyzer",
+    "tauri-apps.tauri-vscode",
+    "tamasfe.even-better-toml",
+    "vadimcn.vscode-lldb",
+    "bradlc.vscode-tailwindcss",
+    "biomejs.biome"
+  ]
+}
