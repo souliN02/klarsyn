@@ -1,0 +1,23 @@
+[workspace]
+members = ["crates/*", "src-tauri"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+license = "MIT"
+publish = false
+
+# The rules in CLAUDE.md, so `npm run check` catches them
+[workspace.lints.clippy]
+expect_used = "deny"
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "deny"
+
+# Cargo ignores a release profile in src-tauri/Cargo.toml, because that isn't the workspace root
+[profile.release]
+codegen-units = 1
+lto = true
+panic = "abort"
+strip = true
