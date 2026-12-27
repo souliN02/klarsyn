@@ -99,9 +99,9 @@ fn console(name: &str) -> Result<(), Error> {
     println!("Type part of a name and press Enter. An empty line stops.");
     thread::scope(|scope| {
         let follower = scope.spawn(|| {
-            let log = drive.open()?;
+            let mut log = drive.open()?;
             measure(&drive);
-            drive.follow(log, &stop)
+            drive.follow(&mut log, &stop)
         });
         for typed in io::stdin().lines().map_while(Result::ok) {
             if typed.is_empty() || follower.is_finished() {

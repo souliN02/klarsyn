@@ -8,8 +8,9 @@ use std::{
     os::windows::ffi::OsStringExt,
     path::{Path, PathBuf},
     process::{Command, Output},
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
     thread,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use klarsyn_core::{Details, Query, ROOT};
@@ -30,6 +31,8 @@ struct VirtualDrive {
 }
 
 impl VirtualDrive {
+    /// It says it has 100 GB, because Windows gives a small drive a very small change log. The
+    /// file for it only grows as large as what is really on it.
     fn new() -> Self {
         let sandbox = std::env::temp_dir()
             .join("klarsyn-sandbox")
@@ -44,7 +47,7 @@ impl VirtualDrive {
         };
         worked(drive.diskpart(&[
             &format!(
-                "create vdisk file=\"{}\" maximum=1024 type=expandable",
+                "create vdisk file=\"{}\" maximum=100000 type=expandable",
                 drive.file()
             ),
             &format!("select vdisk file=\"{}\"", drive.file()),
@@ -248,6 +251,16 @@ impl Mess {
     }
 }
 
+/// Sets the flag at the end of its scope, also when the test fails there. Otherwise the thread that
+/// waits for the flag would keep the test running forever.
+struct StopAtEnd<'a>(&'a AtomicBool);
+
+impl Drop for StopAtEnd<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Relaxed);
+    }
+}
+
 #[track_caller]
 fn passes(drive: &Drive, log: &mut Journal) {
     drive.catch_up(log).unwrap();
@@ -272,14 +285,6 @@ fn the_index_of_a_busy_drive_is_complete() {
     see_every_folder().unwrap();
     let mut mess = Mess::new(PathBuf::from(format!(r"\\?\{name}\")));
 
-    let log_info = |when: &str| {
-        let said = system("fsutil.exe", &["usn", "queryjournal", name]);
-        println!(
-            "LOG {when}: {}",
-            String::from_utf8_lossy(&said.stdout).replace("\r\n", " | ")
-        );
-    };
-    log_info("after format");
     println!("-- Files made just before the scan");
     (0..4_000).for_each(|_| mess.change());
     let drive = Drive::new(name, &saved).unwrap();
@@ -287,13 +292,14 @@ fn the_index_of_a_busy_drive_is_complete() {
     println!("With the log it is {} names", drive.index().len());
     passes(&drive, &mut log);
 
-    log_info("after first scan");
-    println!("-- 10,000 changes, with new scans in the middle of them");
+    println!("-- 10,000 changes while the log is followed, with new scans in the middle of them");
     let mut scanned = Vec::new();
+    let stop = AtomicBool::new(false);
     thread::scope(|scope| {
+        let stop_at_end = StopAtEnd(&stop);
+        let follower = scope.spawn(|| drive.follow(&mut log, &stop));
         let changes = scope.spawn(|| (0..10_000).for_each(|_| mess.change()));
         while !changes.is_finished() {
-            drive.catch_up(&mut log).unwrap();
             drive.search(&Query::parse("a"), 50);
             if scanned.len() < 5 {
                 let folder = virtual_drive
@@ -305,26 +311,36 @@ fn the_index_of_a_busy_drive_is_complete() {
                 scanned.push((other, log));
             }
         }
+        drop(stop_at_end);
+        follower.join().unwrap().unwrap();
     });
-    log_info("after 10,000 changes");
-    for (_, log) in &scanned {
-        println!("LOG scanned at {:#x}", log.next_usn());
-    }
     passes(&drive, &mut log);
     scanned
         .iter_mut()
         .for_each(|(drive, log)| passes(drive, log));
 
     println!("-- A restart, with changes while it was off");
-    drive.save().unwrap();
     drop((drive, log));
     (0..2_000).for_each(|_| mess.change());
     let drive = Drive::new(name, &saved).unwrap();
     let mut log = drive.go_on().unwrap();
     passes(&drive, &mut log);
 
-    println!("-- The log was thrown away, so the saved index can't be used");
-    drive.save().unwrap();
+    println!("-- The log is thrown away while it is followed");
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let stop_at_end = StopAtEnd(&stop);
+        let follower = scope.spawn(|| drive.follow(&mut log, &stop));
+        (0..300).for_each(|_| mess.change());
+        worked(system("fsutil.exe", &["usn", "deletejournal", "/d", name]));
+        (0..300).for_each(|_| mess.change());
+        thread::sleep(Duration::from_secs(2));
+        drop(stop_at_end);
+        follower.join().unwrap().unwrap();
+    });
+    passes(&drive, &mut log);
+
+    println!("-- The log was thrown away before a restart, so the saved index can't be used");
     drop((drive, log));
     worked(system("fsutil.exe", &["usn", "deletejournal", "/d", name]));
     (0..500).for_each(|_| mess.change());

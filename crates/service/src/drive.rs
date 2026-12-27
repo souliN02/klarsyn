@@ -33,8 +33,9 @@ const WAIT: Duration = Duration::from_millis(250);
 const PAGE: usize = 1 << 18;
 /// About how much room one change takes in the log.
 const CHANGE: u64 = 110;
-/// The index is saved again when the log has grown this much. Windows keeps at least 32 MB of it,
-/// so the saved index never gets too old to go on from.
+/// The index is saved again when the log has grown this much. Windows keeps 32 MB of it, so the
+/// saved index never gets too old to go on from. A small drive gets a smaller log than that, but
+/// reading all of it again takes no time.
 const SAVE_AFTER: i64 = 8 << 20;
 /// A file that is written all the time isn't asked for its size more often than this.
 const DETAILS_LAST: Duration = Duration::from_secs(30);
@@ -306,12 +307,12 @@ impl Drive {
     }
 
     /// Keeps the index right until `stop` is set, and then saves it.
-    pub fn follow(&self, mut log: Journal, stop: &AtomicBool) -> Result<(), Error> {
+    pub fn follow(&self, log: &mut Journal, stop: &AtomicBool) -> Result<(), Error> {
         let mut saved = log.next_usn();
         while !stop.load(Relaxed) {
-            if let Err(error) = self.catch_up(&mut log) {
+            if let Err(error) = self.catch_up(log) {
                 println!("Reading all of {} again, because: {error}", self.name);
-                log = self.scan()?;
+                *log = self.scan()?;
                 saved = log.next_usn();
             } else if log.next_usn() - saved > SAVE_AFTER {
                 self.try_to_save();
@@ -365,9 +366,13 @@ impl Drive {
 
     /// Where the next change will be in the log. Makes a log if the drive has none.
     fn end_of_log(&self) -> Result<JournalPosition, Error> {
-        match self.log(NextUsn::Next) {
-            Err(Error::Drive(NtfsReaderError::JournalNotActive)) => {}
-            log => return Ok(log?.position()),
+        loop {
+            match self.log(NextUsn::Next) {
+                Err(Error::Drive(NtfsReaderError::JournalNotActive)) => break,
+                // Another program threw the log away, and Windows is still busy with that
+                Err(Error::Drive(NtfsReaderError::JournalDeleteInProgress)) => thread::sleep(WAIT),
+                log => return Ok(log?.position()),
+            }
         }
         // A new log knows nothing from before, so all of that must be on the disk for the scan
         let make = [
