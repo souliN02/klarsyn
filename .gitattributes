@@ -1,0 +1,2 @@
+# Git on Windows would check files out with CRLF, and Biome only accepts LF
+* text=auto eol=lf

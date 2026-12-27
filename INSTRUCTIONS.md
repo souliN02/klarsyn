@@ -1,0 +1,960 @@
+# Klarsyn: build instructions
+
+Klarsyn is a file explorer for Windows 11 that finds every file, reacts at once and looks like glass. This file is the full specification, written so any coding agent or person can build from it. `CLAUDE.md` holds the short working rules for Claude Code.
+
+**How to use it.** Read sections 1 to 4 once. After that, open the phase you are working on in section 18 and read the sections it names.
+
+1 Goal · 2 Decisions · 3 Parts · 4 Repo layout · 5 Setup · 6 Search by name · 7 A complete index · 8 The search service · 9 Search inside files · 10 USB drives · 11 Folders, tabs, panes · 12 File actions · 13 The look · 14 Speed targets · 15 Settings and privacy · 16 Words in the app · 17 Tests · 18 Phases · 19 Later · 20 Traps
+
+---
+
+## 1. Goal
+
+Explorer is slow to open, slow in big folders, slow on right-click and slow to copy. Its search also misses files that are there: only some folders are in its index, it looks for words so a piece from the middle of a name can be missed, and the index can be out of date.
+
+Klarsyn makes four promises. When two of them pull in different directions, the one higher up wins.
+
+1. **Never lose or damage a file.**
+2. **Never miss a file without saying so.** A search finds every name that contains what was typed, wherever in the name it is. If the index isn't complete right now, the app says that.
+3. **Never make the user wait for the disk.** The window reacts at once and fills in as data arrives.
+4. **Look good.** Glass, in light and dark.
+
+Klarsyn isn't the first of its kind. [Arke](https://github.com/Koimsurai/Arke) is also a Rust explorer with a service that reads the drive's file table. Its licence is AGPL-3.0 and ours is MIT, so never copy code from it.
+
+---
+
+## 2. Decisions
+
+### Chosen by Bekir
+
+| Question | Answer |
+|---|---|
+| What is it for? | His daily explorer on his own PC, and a public portfolio project |
+| Built with | Rust for all file and search work, Tauri 2 and React for the window, VS Code as editor |
+| Admin rights | Approved once, at install. A background service reads the drive. The app runs as a normal user |
+| Search covers | Names on the internal drive, names on USB and external drives, text inside files in his own folders |
+| Must be in version 1 | Tabs, and two panes side by side |
+| Where speed matters | Opening a window, big folders, right-click, and copying, moving and deleting |
+| Look | Its own look: glass, like an iPhone |
+| App language | English, with Danish as a setting |
+
+### Defaults (change them here first, then in the code)
+
+| Default | Value |
+|---|---|
+| Name and id | Klarsyn (Danish for seeing clearly), `dk.bekir.klarsyn`, repo `souliN02/klarsyn` |
+| Windows | 11 only, 64-bit |
+| Licence | MIT |
+| Not in version 1 | Preview pane, thumbnails, the full Windows right-click menu, network drives, extras for OneDrive |
+| Delete | Always to the Recycle Bin. Permanent only with Shift+Delete and a question |
+| Internet | Never used. No telemetry, no update check |
+| Win+E and double-clicking folders | Stay with Explorer until Bekir turns it on (phase 9) |
+
+---
+
+## 3. How the parts fit together
+
+```
+┌─ klarsyn.exe ─── normal user ──────────┐        ┌─ klarsyn-service.exe ─── system ──┐
+│ React window: draws the rows on screen │        │ Name index in memory              │
+│ Rust core: folder lists, file actions, │◄─pipe─►│ Reads the drive's file table      │
+│ text search, settings                  │        │ Follows the drive's change log    │
+└───────────────┬────────────────────────┘        │ Answers searches, changes nothing │
+                │ starts                          └───────────────────────────────────┘
+┌───────────────▼────────────────────────┐
+│ klarsyn.exe --text-worker              │
+│ Pulls text out of PDF and Word files   │
+│ Low priority, allowed to crash         │
+└────────────────────────────────────────┘
+```
+
+Why it is split like this:
+
+- Only the service has extra rights, so it is kept tiny. It can read the file table and answer questions, nothing else.
+- Everything that changes files runs in the app as the user, so Windows' own permissions apply.
+- Files from strangers can crash a PDF reader. That happens in the worker, where it can't take the window down.
+
+### Libraries (versions checked 27 December 2026)
+
+| Job | Use |
+|---|---|
+| App shell | `tauri` 2.13 with `single-instance`, `global-shortcut`, `autostart`, `window-state` plugins |
+| Windows calls | `windows` 0.101, `windows-service` 0.8 |
+| File table and change log | `ntfs-reader` 0.6 |
+| Fast text matching, threads | `memchr` 2.8, `rayon` 1.12, `unicode-normalization` 0.1 |
+| Pipe | `tokio` 1.55 named pipes, `serde_json` |
+| Text search | `rusqlite` 0.44 with `bundled`, `zstd` 0.14, `pdf-extract` 0.12, `zip` 9, `quick-xml` 0.43, `calamine` 0.41, `encoding_rs` 0.8 |
+| Watching folders | `notify` 9 |
+| Errors and logs | `thiserror` 2, `tracing` 0.1 with `tracing-appender` 0.2 |
+| Dragging files out of the window | `tauri-plugin-drag` 2.2 (npm: `@crabnebula/tauri-plugin-drag`) |
+| Rust types to TypeScript | `ts-rs` 12 |
+| Window | React 19, TypeScript, Vite 8, Tailwind 4, Zustand 5, `@tanstack/react-virtual` 3 |
+| Icons and font | `@phosphor-icons/react` 2, `@fontsource-variable/inter` 6 |
+| Tests and lint | `proptest`, `tempfile`, Vitest, Biome, clippy, rustfmt |
+
+Another library needs a reason in the pull request.
+
+---
+
+## 4. Repo layout
+
+```
+klarsyn/
+  Cargo.toml          workspace (crates/* and src-tauri), and the release profile
+  crates/
+    core/             matching, ranking, query parsing, selection, undo list. No Windows calls, no Tauri
+    protocol/         the messages between app and service
+    winfs/            everything that calls Windows: folder lists, file actions, drives, shell
+    service/          klarsyn-service.exe
+  src-tauri/          the app: commands, windows, pipe client, text index, text worker
+    tauri.conf.json, tauri.release.conf.json
+    windows/hooks.nsh installer steps for the service
+  src/                React: components/, features/, lib/api.ts, locales/en.ts, locales/da.ts
+  scripts/            dev-service.ps1
+  docs/               progress.md, benchmarks.md, look.png
+```
+
+- The packages are called `klarsyn-core`, `klarsyn-protocol`, `klarsyn-winfs` and `klarsyn-service`. The app itself is `klarsyn`.
+- `core` starts with `#![forbid(unsafe_code)]`. Unsafe code lives only in `winfs` and `service`, and every block has a `// SAFETY:` line saying why it is fine.
+- React calls Rust only through `src/lib/api.ts`, one function per command, with types made by `ts-rs`.
+
+---
+
+## 5. Setting up the computer
+
+Rust was not installed on Bekir's laptop when this was written, so start here.
+
+1. **C++ build tools.** In Visual Studio Installer, tick "Desktop development with C++". If Visual Studio is already there, choose Modify and add it. If not, install Visual Studio Build Tools and tick the same box.
+2. **Rust.** Then open a new terminal.
+   ```powershell
+   winget install --id Rustlang.Rustup
+   rustup default stable-msvc
+   rustc --version      # 1.94 or newer
+   node --version       # an LTS version, 22.12 or newer
+   ```
+3. **VS Code extensions:** rust-analyzer, Tauri, Even Better TOML, CodeLLDB, Tailwind CSS IntelliSense, Biome.
+4. **The project.** The quotes around `"--"` matter in PowerShell.
+   ```powershell
+   npm create tauri-app@latest klarsyn "--" --template react-ts --manager npm --identifier dk.bekir.klarsyn --yes
+   cd klarsyn
+   git init
+   npm install
+   npm run tauri dev
+   ```
+5. Put `CLAUDE.md` and `INSTRUCTIONS.md` in the `klarsyn` folder, and `klarsyn-look.png` in it as `docs/look.png`.
+
+VS Code and Claude Code always run as a normal user, never as administrator.
+
+### Scripts in package.json
+
+```json
+{
+  "dev": "vite",
+  "build": "tsc && vite build",
+  "build:all": "cargo build --release -p klarsyn-service && npm run build",
+  "tauri": "tauri",
+  "service:dev": "powershell -ExecutionPolicy Bypass -File scripts/dev-service.ps1",
+  "test": "vitest run && cargo test --workspace",
+  "check": "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && biome check . && tsc --noEmit && npm run test",
+  "release": "tauri build --features real-files --config src-tauri/tauri.release.conf.json"
+}
+```
+
+`scripts/dev-service.ps1` builds as a normal user and starts only the finished program as admin, so no build files end up owned by the administrator:
+
+```powershell
+cargo build -p klarsyn-service
+if ($LASTEXITCODE -ne 0) { exit 1 }
+Start-Process -Verb RunAs -FilePath "$PWD\target\debug\klarsyn-service.exe" -ArgumentList "console"
+```
+
+### src-tauri/tauri.conf.json
+
+Both files are checked against Tauri's own schema. Three settings are easy to get wrong: `perMachine` (section 8), `dragDropEnabled` (section 12) and `visible: false` (the window is shown after React has painted, so there is no white flash).
+
+```json
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Klarsyn",
+  "version": "0.1.0",
+  "identifier": "dk.bekir.klarsyn",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build:all",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Klarsyn",
+        "width": 1240,
+        "height": 780,
+        "minWidth": 720,
+        "minHeight": 480,
+        "visible": false,
+        "decorations": false,
+        "transparent": true,
+        "noRedirectionBitmap": true,
+        "dragDropEnabled": true,
+        "windowEffects": { "effects": ["acrylic"] }
+      }
+    ],
+    "security": {
+      "csp": {
+        "default-src": "'self'",
+        "img-src": "'self' data: http://icon.localhost",
+        "style-src": "'self' 'unsafe-inline'",
+        "connect-src": "ipc: http://ipc.localhost"
+      }
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "windows": {
+      "nsis": {
+        "installMode": "perMachine",
+        "installerHooks": "./windows/hooks.nsh"
+      }
+    }
+  }
+}
+```
+
+### src-tauri/tauri.release.conf.json
+
+`npm run release` adds this file on top. It has to be separate, because Tauri's build script stops when a file listed under `resources` doesn't exist, and in development the finished service isn't there.
+
+```json
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "resources": { "../target/release/klarsyn-service.exe": "klarsyn-service.exe" }
+  }
+}
+```
+
+---
+
+## 6. Search by name
+
+### What counts as a match
+
+- What was typed is split at spaces. Every part must be in the name, in any order. `"Quotes"` keep spaces together.
+- A part matches **anywhere** in the name, with capitals ignored.
+- Hyphens, underscores, dots and brackets are ordinary characters. That is why leaving something out is written `not:old` and never `-old`.
+- Danish letters: `å` typed as one letter or as `a` plus a ring is the same. Plain letters also find the Danish ones, so `kokken` and `koekken` both find `Køkken`. A typed `ø` finds only `ø`.
+- `*` is any text and `?` is one character. The part can still sit anywhere in the name.
+- A part with `\` or `/` in it is matched against the whole path.
+- Filters: `ext:pdf,docx`, `kind:folder`, `kind:file`, `in:"C:\School"`, `not:old`. Any other word before a colon is ordinary text.
+- Windows shows some folders under a Danish name, so `Dokumenter` must find `Documents`. The app adds those folders itself by comparing with their display names.
+
+Use these two functions as they are. A search built on them was compared with a plain one-by-one check of 1.5 million names and gave the same answers.
+
+```rust
+use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+
+/// Names: one form for "Å" typed as one letter or as "A" plus a ring, and no capitals.
+pub fn fold_name(s: &str) -> String {
+    s.nfc().flat_map(char::to_lowercase).nfc().collect()
+}
+
+/// Plain-letter spellings of an already folded name: "køkken" gives "kokken" and "koekken".
+/// Empty for names that are plain ASCII, which is nearly all of them.
+pub fn ascii_spellings(folded: &str) -> Vec<String> {
+    if folded.is_ascii() {
+        return Vec::new();
+    }
+    let spell = |danish_pairs: bool| -> String {
+        let mut out = String::with_capacity(folded.len() + 4);
+        for c in folded.chars() {
+            match c {
+                'æ' => out.push_str("ae"),
+                'ø' => out.push_str(if danish_pairs { "oe" } else { "o" }),
+                'å' if danish_pairs => out.push_str("aa"),
+                _ => out.extend(c.nfd().filter(|c| !is_combining_mark(*c))),
+            }
+        }
+        out
+    };
+    let mut forms = vec![spell(false), spell(true)];
+    forms.dedup();
+    forms.retain(|f| f != folded);
+    forms
+}
+```
+
+A part matches when the folded name contains it or, if the part is plain ASCII, when one of the name's ASCII spellings contains it. Check part by part, so `køkken cafe` finds `Køkken på café.txt`.
+
+### Test table
+
+Names: `Budget 2026.xlsx`, `husholdningsbudget.csv`, `Gammelt BUDGET.pdf`, `Køkken.pdf`, `Køkken på café.txt`, `cafe.txt`, `Århus.docx`, `Århus rejse.md` (with `Å` written as `A` + U+030A), `aarhus.docx`, `rapport-2026_final(2).docx`, `uge 2.md`, `Uge 10.md`
+
+| Typed | Must find exactly |
+|---|---|
+| `budget` | `Budget 2026.xlsx`, `husholdningsbudget.csv`, `Gammelt BUDGET.pdf` |
+| `kokken`, `koekken` or `KØK` | `Køkken.pdf`, `Køkken på café.txt` |
+| `køkken cafe` | `Køkken på café.txt` |
+| `cafe` | `Køkken på café.txt`, `cafe.txt` |
+| `café` | `Køkken på café.txt` |
+| `århus` | `Århus.docx`, `Århus rejse.md` |
+| `aarhus` or `arhus` | `Århus.docx`, `Århus rejse.md`, `aarhus.docx` |
+| `final rapport`, `-2026_` or `(2)` | `rapport-2026_final(2).docx` |
+| `*.pdf` | `Gammelt BUDGET.pdf`, `Køkken.pdf` |
+| `uge ?.md` | `uge 2.md`, `Uge 10.md` |
+| `"uge ?.md"` | `uge 2.md` |
+
+### How the index is stored
+
+- One long text buffer holds every folded name, each ending in a zero byte. A second, small buffer holds the ASCII spellings. Beside them sit plain arrays: where each name starts, the original name, the file id, the parent's id, size, date, attributes.
+- The longest part of the query is searched for with `memchr::memmem` over the whole buffer, split over all cores. A binary search in the start positions turns each hit into an entry. The other parts are then checked on that entry only.
+- Entries are looked up by the full 64-bit file id, never by path. Paths are built from the parent ids when a row is shown, so renaming a folder costs one change.
+- **A file can have several names (hard links). Give every name its own entry** with `file.hard_links()`. `FileInfo` gives only one name per file, and the others would silently be missing.
+- Removed entries are marked dead. Rebuild the buffers when more than 10% are dead.
+
+A prototype of this design searched 1.5 million names on two CPU cores in 1 to 9 ms for ordinary words. The worst case, the single letter `e` with a million hits, took 122 ms including ranking. It used 124 MB and gave the same answers as checking every name one by one.
+
+### Order of the results
+
+1. The name is exactly what was typed (with or without the extension), wherever it is.
+2. Ordinary folders: name starts with it, then a word in the name starts with it, then anywhere.
+3. System and app folders, sorted the same way: `Windows`, `Program Files`, `ProgramData`, `AppData`, `node_modules`, `.git`, `target`.
+
+Newest first within each step. Group 3 gets its own heading with the number of files in it. Nothing is ever left out of the count.
+
+### While typing
+
+Search on every key press, with no built-in delay. Each query has a rising number. The service drops older queries, and the window ignores answers to them. The answer holds the total and the first 200 rows. More rows are fetched while scrolling.
+
+---
+
+## 7. Keeping the name index complete
+
+This section is what makes promise 2 true.
+
+### Start-up, for each NTFS drive
+
+1. Open the change log (USN journal) and note its position. **This comes before the scan.** Noting it afterwards loses every file made while the scan was running.
+2. Scan the file table with `MftScan`. It needs a few MB, where `Mft::new` needs about 1 KB per file.
+3. Read the change log from the noted position and apply everything.
+4. Keep following it. Save the index and the position every 10 minutes and when the service stops.
+
+If an internal drive has no change log (`JournalNotActive`), create one with `fsutil usn createjournal m=67108864 a=8388608 D:`. Without it the index can't stay complete.
+
+After a restart, load the saved index and go on from the saved position (`NextUsn::Custom`). On `JournalIdMismatch` or `JournalEntryDeleted` the log no longer reaches back far enough. Throw the saved index away and scan again.
+
+### What to do with each record
+
+| Record says | Do this |
+|---|---|
+| `FILE_DELETE` with `CLOSE` | Remove by file id. Test for this first, because one record can say both created and deleted |
+| `FILE_CREATE` or `RENAME_NEW_NAME` | Add or update by file id. Don't wait for `CLOSE`, or a download in progress can't be found |
+| `RENAME_OLD_NAME` | Nothing, the new name follows |
+| `HARD_LINK_CHANGE`, or a rename of a file with several names | Read all names of that file again (`OpenFileById`, `FindFirstFileNameW`) |
+| `DATA_*` or `BASIC_INFO_CHANGE` | Mark size and date as old. Read them again when the row is shown, at most every 30 seconds |
+
+Leave out the reserved records and everything under `$Extend`. Windows moves some deleted files there under random names.
+
+### Tell the truth about the state
+
+The service always knows which of these it is in, and the window always shows it (words in section 16): **building** with percent, **catching up** with the number of changes, **up to date**, or **not running**.
+
+### The trust test
+
+`klarsyn-service audit C:` lists the whole drive the ordinary way, folder by folder, and compares it with the index. Files that changed during the run are checked a second time. It passes when nothing is missing and nothing is extra. Every difference is printed with its path.
+
+Run it at the end of phase 1, after a restart, and before every release. CI runs the same test on a small virtual drive after 10,000 random creates, renames, moves and deletes.
+
+---
+
+## 8. The search service
+
+`klarsyn-service.exe` has these commands: `install`, `uninstall`, `start`, `stop`, `run` (called by Windows), `console` (for development, in an admin terminal) and `audit <drive>`.
+
+### Security rules
+
+1. **It is installed in Program Files.** A system service in a folder that normal programs can write to would let any program take over the PC. Tauri's default install mode puts the app in such a folder, so `perMachine` is required.
+2. **It only reads.** The messages are hello, status, search, more rows, and refresh (section 10). No message writes, deletes, opens or starts anything.
+3. **The pipe is closed to others.** `\\.\pipe\klarsyn-v1`, made with `first_pipe_instance(true)`, no remote clients, and the security descriptor `D:P(A;;FA;;;SY)(A;;0x12019b;;;IU)`. Signed-in users can talk to it but can't create a fake copy of it.
+4. **The app checks who it is talking to.** The process id from `GetNamedPipeServerProcessId` must be the one `QueryServiceStatusEx` reports for the service.
+5. **File names are private too.** Names inside another person's profile folder are never returned. Find out who is asking from the pipe itself (impersonate, read the user's SID, revert) and look up the profile folder by SID. Never trust a user name in a message.
+6. **Limits.** 64 KB per message, 512 characters per query, 8 connections, 5 seconds per message.
+7. **The saved index is locked.** `C:\ProgramData\Klarsyn` gets `D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`, so only the system and administrators can read it.
+8. No network code in this crate.
+
+### Messages
+
+A 4-byte length (little endian), then JSON. Easy to read while debugging, and fast enough because an answer never holds more than 500 rows.
+
+```
+app      {"v":1,"id":7,"type":"search","query":"budget","scope":"everywhere","sort":"best","limit":200}
+service  {"v":1,"id":7,"type":"results","total":1512,"in_system_folders":1474,"state":"up_to_date","rows":[...]}
+```
+
+The app and the service send `v` in every message. If the versions differ, the app asks the user to restart the service and says why.
+
+### Installer steps (`src-tauri/windows/hooks.nsh`)
+
+```nsh
+!macro NSIS_HOOK_PREINSTALL
+  ; an update can't replace the service while it is running
+  IfFileExists "$INSTDIR\klarsyn-service.exe" 0 +2
+    ExecWait '"$INSTDIR\klarsyn-service.exe" stop'
+!macroend
+
+!macro NSIS_HOOK_POSTINSTALL
+  ExecWait '"$INSTDIR\klarsyn-service.exe" install'
+!macroend
+
+!macro NSIS_HOOK_PREUNINSTALL
+  ExecWait '"$INSTDIR\klarsyn-service.exe" uninstall'
+!macroend
+```
+
+`install` registers the service (automatic start, restart on failure) and starts it. `uninstall` stops it, removes it and deletes `C:\ProgramData\Klarsyn`.
+
+### When the service isn't running
+
+Klarsyn still works as an explorer. Search walks the current folder and its subfolders instead, the window says so, and a button starts the service (Windows asks for admin).
+
+---
+
+## 9. Search inside files
+
+### Which files
+
+- Documents, Desktop and Downloads, plus any folder added in settings. Get the first three from `SHGetKnownFolderPath`, never from a fixed path.
+- Skip the contents of `node_modules`, `.git`, `target`, `dist`, `build`, `.venv`, `__pycache__`, and hidden and system folders. Their names are still found by name search.
+- **Never open a file that is only stored online.** Check for `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS` and `FILE_ATTRIBUTE_RECALL_ON_OPEN` first. Reading such a file downloads it, and an indexer that ignores this downloads a whole OneDrive.
+
+| Type | How | Limit |
+|---|---|---|
+| Plain text and code | UTF-8, then UTF-16 with a byte order mark, then Windows-1252. Skip it if the first 8 KB hold a zero byte and there is no such mark | 10 MB |
+| `.pdf` | `pdf-extract` | 100 MB |
+| `.docx`, `.pptx` | `zip` and `quick-xml`. Join the text pieces (`<w:t>`, `<a:t>`) inside one paragraph with nothing between them, because Word cuts words into pieces | 100 MB |
+| `.xlsx` | `calamine`, one line per row | 100 MB |
+
+`pdf-extract` was picked by testing. On nine real PDFs it found at least 99.6% of the words that Chrome's PDF engine found, and it read Danish letters correctly in files made by Chrome, LibreOffice and LaTeX. `pdf_oxide` needs twice as many packages and read `ø` as `ł` in the LaTeX file.
+
+### The worker
+
+- The app starts itself again with `--text-worker`, at low priority, inside a job object that limits memory to 1 GB and ends the worker with the app.
+- One file at a time over stdin and stdout. After 20 seconds the worker is killed, the file is marked failed, and a new worker goes on with the next file.
+- This has to be its own process. PDF readers can crash or hang on odd files, and `catch_unwind` does nothing in release builds because Tauri's template sets `panic = "abort"`.
+- Newest files first. Pause on battery saver and while files are being copied.
+
+### Storage
+
+SQLite in `%LOCALAPPDATA%\Klarsyn\text.db`, in WAL mode.
+
+```sql
+create table doc (
+  id        integer primary key,
+  path      text not null unique,
+  path_key  text not null,             -- folded, for searching in one folder
+  size      integer not null,
+  mtime     integer not null,
+  kind      text not null,             -- text, pdf, docx, xlsx, pptx
+  status    text not null,             -- ok, partial, no_text, busy, protected, failed, online_only, too_big
+  note      text,
+  extractor integer not null,          -- raise it when the reading code changes, then those files are read again
+  original  blob                       -- zstd, used for the line shown under a result
+);
+
+create virtual table doc_text using fts5(body, tokenize = 'trigram', detail = none);
+-- rowid is doc.id, body is fold_text(original)
+```
+
+**Keep the trigram index.** Danish glues words together, and a word index can't look inside them. Measured on 7,670 files with 120 MB of text, with Danish words planted in them:
+
+| Index | Files found for `budget` | `vurdering` | `brødsopskrift` | Size compared with the text |
+|---|---|---|---|---|
+| Whole words and word starts | 18 of 53 | 0 of 40 | 0 of 54 | 1.6 times |
+| Trigram, `detail = full` | 53 of 53 | 40 of 40 | 54 of 54 | 2.9 times |
+| **Trigram, `detail = none`** | **53 of 53** | **40 of 40** | **54 of 54** | **1.2 times** |
+
+The slowest query with `detail = none` took 37 ms. The packed originals add about 0.3 times the size of the text.
+
+```rust
+/// Text inside files: splits joined letters such as "ﬁ", turns line breaks into spaces, and adds
+/// words that a line break cut in two ("årsreg-" + "nskabet") as whole words at the end.
+pub fn fold_text(s: &str) -> String {
+    let clean: String = s.nfkc().filter(|c| *c != '\u{ad}').flat_map(char::to_lowercase).nfc().collect();
+    let mut out = String::with_capacity(clean.len());
+    for word in clean.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    let lines: Vec<&str> = clean.lines().map(str::trim).collect();
+    for pair in lines.windows(2) {
+        let (Some(head), Some(tail)) = (pair[0].split_whitespace().last(), pair[1].split_whitespace().next()) else { continue };
+        let Some(head) = head.strip_suffix(['-', '\u{2010}']) else { continue };
+        if head.ends_with(char::is_alphabetic) && tail.starts_with(char::is_alphabetic) {
+            out.push(' ');
+            out.push_str(head);
+            out.push_str(tail);
+        }
+    }
+    out
+}
+
+/// SQLite GLOB pattern for "contains this", with GLOB's own special characters made ordinary.
+pub fn glob_contains(term: &str) -> String {
+    let mut out = String::from("*");
+    for c in fold_text(term).chars() {
+        match c {
+            '*' | '?' | '[' => { out.push('['); out.push(c); out.push(']'); }
+            _ => out.push(c),
+        }
+    }
+    out.push('*');
+    out
+}
+```
+
+```sql
+-- one "glob" per part of the query, each value made by glob_contains
+select doc.id, doc.path
+from doc_text join doc on doc.id = doc_text.rowid
+where doc_text.body glob ?1 and doc_text.body glob ?2
+order by doc.mtime desc
+limit 200;
+```
+
+Use the two Rust functions as they are too. They passed 30,000 random searches against a plain check.
+
+Use `GLOB`, not `LIKE`. SQLite's `LIKE` ignores capitals only for A to Z, so it misses `RÅDIGHED` when someone types `rådighed`.
+
+### In the window
+
+- The `Aa` button turns text search on and off. It starts at three letters, because the index is built from groups of three. Name search works from one.
+- Results come in two groups, Names and Inside files. Under each file is the first place it was found, about 60 characters on each side, with the found part marked.
+- The status shows how many files are ready and how many are waiting. A click lists the ones that couldn't be read and why: password, scanned without text, too big, only online.
+- When the app starts, compare path, size and date with the database and queue what changed. While it runs, watch the folders with `notify` and wait two seconds after the last change.
+
+---
+
+## 10. USB and external drives
+
+- The service checks `GetLogicalDrives` every two seconds to see drives come and go.
+- `GetDriveTypeW` calls most external hard drives "fixed". Ask for the connection type (`IOCTL_STORAGE_QUERY_PROPERTY`, `BusTypeUsb`) and treat USB as removable.
+- **NTFS drives** are read like the internal one, but never keep the drive open. Every three seconds: open, read the change log, close. An open handle makes Windows refuse to eject the drive. If the drive has no change log, don't create one on someone's stick. Treat it like the next kind.
+- **exFAT, FAT32 and anything else that isn't NTFS** has no file table to read. Walk all folders when it is plugged in, and again in the background when a search includes a drive last walked more than 60 seconds ago. After a file action on such a drive, the app sends `refresh` with the folder, and the service reads that folder again. It accepts `refresh` only for drives without a change log.
+- A folder that is open on a removable drive is re-read every two seconds instead of watched, for the same reason.
+- When a drive is pulled out, its results disappear at once and tabs on it say so.
+
+---
+
+## 11. Folders, tabs and panes
+
+### The list lives in Rust
+
+React only ever gets the rows on screen. As JSON, 100,000 rows are 10 MB and 60 rows are 5 KB.
+
+| Command | Gives back |
+|---|---|
+| `open_folder(path)` | list id, number of items so far, first rows |
+| `rows(list, start, count)` | the rows for that part of the list |
+| `sort(list, key, direction)` | nothing, then a `list-changed` event |
+| `ids_between(list, from, to)` | ids for a Shift+click |
+| `close_list(list)` | nothing |
+
+- Read folders on a worker thread. Show the first 200 rows as soon as they are there, and sort when the folder is complete.
+- On Windows, `DirEntry::metadata()` already has size and dates from the listing. Never ask for each file again.
+- **Order.** Make one sort key per name with `LCMapStringEx` (`LCMAP_SORTKEY | NORM_IGNORECASE | SORT_DIGITSASNUMBERS`, the user's language) and compare the bytes. `Uge 2` comes before `Uge 10`, and Æ, Ø, Å come after Z. Folders first, with a setting to turn that off.
+- **Selection** is kept in React as "these ids" or "everything except these ids". Ids don't change when the list is sorted. Rust turns them into paths when an action starts.
+- **Changes from outside** arrive through `notify` and are put into the list without moving the scroll position or the selection. If the watcher reports lost events, read the folder again.
+- **Names.** Show Windows' display name for its own folders (`SHGFI_DISPLAYNAME`), so a Danish Windows says Dokumenter. The address and "Copy path" show the real path.
+- **Icons.** Our own folder icon, and Phosphor icons for common file types. Programs, shortcuts and unknown types use the Windows icon, loaded after scrolling stops, kept in memory, and served from `icon://`.
+- **Opening.** Files open with `ShellExecuteExW` on a worker thread. Places Klarsyn can't show, such as Control Panel, Network and the Recycle Bin, open in Explorer.
+- **Long and odd names.** Paths over 260 characters and names such as `nul` or ones ending in a dot must open, rename and delete. `winfs` uses `\\?\` paths for this.
+
+### Tabs and panes
+
+- Tabs belong to the window. Each tab remembers one or two panes, their folders and their order.
+- The active pane has a coloured edge. Everything typed or pressed goes to it.
+- Search results open in the active pane as an ordinary list, so they can be sorted, selected and dragged into the other pane.
+- Tabs come back after a restart. Dragging files over a tab opens it after 600 ms.
+- Below 900 px width only the active pane shows, with a button to switch.
+
+### Keys
+
+None of these use Ctrl+Alt, because that is AltGr on a Danish keyboard and Ctrl+Alt+E types €.
+
+| Keys | Does |
+|---|---|
+| Win+Shift+E | Open Klarsyn from anywhere. If the keys are taken, say so in settings and let the user choose others |
+| Ctrl+F, Ctrl+Shift+F | Search everywhere, search this folder |
+| Ctrl+T, Ctrl+W, Ctrl+Shift+T | New tab, close tab, bring back the closed tab |
+| Ctrl+Tab, Ctrl+Shift+Tab | Next tab, previous tab |
+| Ctrl+1, Ctrl+2, F6 | One pane, two panes, switch pane |
+| F7, F8 | Copy or move the selection to the other pane |
+| Enter, Ctrl+Enter, Shift+Enter | Open, open in a new tab, open in the other pane |
+| Alt+Left or Backspace, Alt+Right, Alt+Up | Back, forward, up |
+| Ctrl+L | Type an address |
+| F2, Delete, Shift+Delete, Ctrl+Z | Rename, Recycle Bin, delete permanently, undo |
+| Ctrl+C, Ctrl+X, Ctrl+V, Ctrl+A | As everywhere else |
+| Ctrl+Shift+C, Ctrl+Shift+N, Alt+Enter | Copy path, new folder, properties |
+| Letters | Jump to the first name that starts with them |
+
+---
+
+## 12. File actions
+
+### Safety rules
+
+1. **Development builds can't touch real files.** Every file action first calls one check in `winfs`, which refuses anything outside `%TEMP%\klarsyn-sandbox`. The only build without that limit is the one from `npm run release`, which turns on the cargo feature `real-files`. Klarsyn's own settings and databases (section 15) are not file actions.
+2. Delete means the Recycle Bin. If Windows can't put the files there, because they are too big or on a USB stick, ask before going on (`FOFX_RECYCLEONDELETE`, `FOF_WANTNUKEWARNING`).
+3. Shift+Delete asks first, with the number of files, their size and the first names. Cancel is the default button.
+4. Never overwrite without asking. Offer Replace, Keep both and Skip, show size and date of both files, and offer the same answer for the rest.
+5. Never follow links when copying or deleting folders. Deleting a junction removes the link and leaves the target alone.
+6. A move to another drive deletes the original only after the whole copy has succeeded.
+7. Everything except permanent delete can be undone with Ctrl+Z.
+
+### The engine for version 1
+
+- `IFileOperation` on its own STA thread. It is the engine Explorer uses, so permissions, admin prompts, locked files and the Recycle Bin work as people expect.
+- `IFileOperationProgressSink` gives progress and results. `PostDeleteItem` hands over the item's new place in the Recycle Bin. Keep it, because undo needs it.
+- The window doesn't wait. Rows disappear or appear at once, marked as pending. If something fails they come back with the reason.
+- A move on the same drive is a rename, so it takes no time whatever the size.
+- A small pill shows progress. A click opens the details, with cancel.
+
+### Copy and paste, drag and drop
+
+- Copy and cut put `CF_HDROP` and "Preferred DropEffect" on the clipboard, so files can be copied in Klarsyn and pasted in Explorer, and the other way round.
+- `dragDropEnabled` must stay on to receive files from other apps, and on Windows that switches off HTML drag and drop inside the page. So every drag of files, between our own panes too, is a real Windows drag started with `tauri-plugin-drag`. Drops come back as Tauri events with a position.
+- Same drive moves, another drive copies. Ctrl always copies, Shift always moves. Show which one it will be while dragging.
+
+### Right-click menu
+
+It is drawn by React from what is already in memory, and no code from other programs is loaded. That is what makes it fast.
+
+- **On files and folders:** Open, Open with (`SHOpenWithDialog`), Open in new tab, Open in other pane, Cut, Copy, Copy path, Rename, Delete, Properties (`SHObjectProperties`)
+- **On empty space:** New folder, New text file, Paste, Sort by, Open in Terminal, Open in VS Code if it is installed, Properties
+
+### The fast engine (phase 8)
+
+- **First find out what is slow.** Time `IFileOperation` on 20,000 small files with a profiler. Arke reports about a quarter of a second for that many files to the Recycle Bin, against about 40 seconds in Explorer, because Windows skips its check of every file first. Find our own way to do the same with Windows' functions. Never write into `$Recycle.Bin` by hand, because its format isn't documented.
+- **Permanent delete:** our own, on several threads, with `FILE_DISPOSITION_FLAG_POSIX_SEMANTICS`.
+- **Copying many small files:** `CopyFile2` on several threads for files under 1 MB, one at a time for larger ones, and one thread only on hard disks and USB. Copy to a temporary name and rename when done.
+- It ships only if it passes every safety test and is at least twice as fast as the version 1 engine on Bekir's laptop.
+
+---
+
+## 13. The look
+
+Glass like on an iPhone: rounded, floating controls you can see the wallpaper through, and calm, readable lists underneath. The accent is the green you see at the edge of a thick pane of glass. `docs/look.png` shows both modes and is the reference for spacing and proportions.
+
+### Three layers
+
+| Layer | What | How |
+|---|---|---|
+| Window | The wallpaper, blurred | Windows' acrylic effect plus `--body-tint`. CSS can't blur the desktop, only Windows can |
+| Panes | File lists | `--sheet`, nearly solid so text is always readable |
+| Controls | Tabs, search field, sidebar, pane header, menus | `--glass`, a 1 px `--edge` and a 1 px `--shine` line inside the top |
+
+### Colours
+
+```css
+:root {
+  color-scheme: light;
+  --ink: #0f1f1b;
+  --ink-2: #40524d;
+  --accent: #07604c;
+  --on-accent: #ffffff;
+  --danger: #a11e17;
+  --folder: #1f8f74;
+  --body-tint: rgb(214 230 225 / 0.35);
+  --sheet: rgb(255 255 255 / 0.84);
+  --glass: rgb(255 255 255 / 0.6);
+  --edge: rgb(8 88 70 / 0.2);
+  --shine: rgb(255 255 255 / 0.85);
+  --row-hover: rgb(8 88 70 / 0.06);
+  --row-on: rgb(7 96 76 / 0.14);
+  --mark: #ffe27a;
+  --mark-ink: #2b2200;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --ink: #edf6f3;
+  --ink-2: #afc1bc;
+  --accent: #6fe3c4;
+  --on-accent: #06251d;
+  --danger: #ffa094;
+  --folder: #4cc7a6;
+  --body-tint: rgb(8 18 16 / 0.45);
+  --sheet: rgb(14 22 20 / 0.82);
+  --glass: rgb(28 40 38 / 0.68);
+  --edge: rgb(150 240 214 / 0.22);
+  --shine: rgb(255 255 255 / 0.16);
+  --row-hover: rgb(150 240 214 / 0.07);
+  --row-on: rgb(111 227 196 / 0.18);
+  --mark: #f2c94c;
+  --mark-ink: #2b2200;
+}
+
+/* Windows' "Transparency effects" is off. Use the same values when our own glass setting is off */
+@media (prefers-reduced-transparency: reduce) {
+  :root { --body-tint: #eef3f1; --sheet: #ffffff; --glass: #ffffff; }
+  :root[data-theme="dark"] { --body-tint: #121b19; --sheet: #0e1614; --glass: #1c2826; }
+}
+```
+
+The see-through values were worked out for the worst wallpaper: pure black in light mode, pure white in dark mode. Text needs 4.5 to 1.
+
+| Text | Light | Dark |
+|---|---|---|
+| `--ink` on a pane | 11.7 | 9.6 |
+| `--ink-2` on a pane | 5.7 | 5.6 |
+| `--accent` on a pane | 5.2 | 6.8 |
+| `--danger` on a pane | 5.3 | 5.4 |
+| `--ink` on glass | 6.0 | 4.8 |
+
+- Text on glass uses `--ink` only. `--ink-2` is too weak there (2.9 and 2.8).
+- On a selected row, `--ink-2` becomes `--ink`.
+
+### Glass that floats over our own content
+
+Rows slide under the pane header, so the header and the menus need a real blur. A plain `backdrop-filter: blur()` leaves a sharp ghost of the text, because the panes are slightly see-through. The filter below makes the blurred copy solid, which removes the ghost. Tested in Chrome 159, the same engine as WebView2.
+
+```html
+<svg width="0" height="0" aria-hidden="true" style="position: absolute">
+  <filter id="frost" x="0" y="0" width="1" height="1" color-interpolation-filters="sRGB">
+    <feGaussianBlur stdDeviation="14" edgeMode="duplicate" />
+    <feComponentTransfer><feFuncA type="linear" slope="12" /></feComponentTransfer>
+  </filter>
+</svg>
+```
+
+```css
+.glass-over-content {
+  background: color-mix(in srgb, var(--glass) 75%, transparent);
+  backdrop-filter: url(#frost) saturate(1.6);
+}
+
+/* on the box that scrolls, so rows fade before they reach the gap above the header */
+.pane-scroll {
+  mask-image: linear-gradient(to bottom, transparent 0 6px, rgb(0 0 0 / 0.7) 16px 44px, #000 54px);
+}
+```
+
+### Rules that keep glass fast
+
+- `backdrop-filter` only on pane headers, menus and dialogs, never on rows or anything repeated. The tabs, search field and sidebar don't need it, because the window is already blurred behind them.
+- No animation on list rows. Menus and dialogs may fade and move for up to 160 ms. Nothing moves with `prefers-reduced-motion`.
+- Windows may swap acrylic for a flat colour when the window isn't active or the battery is low. Check that the window looks right on top of a flat colour too.
+
+### Sizes and type
+
+- Inter, bundled with the app, with even-width digits for sizes and dates (`font-variant-numeric: tabular-nums`). Apple's SF font and SF Symbols may only be used on Apple's platforms.
+- Text 14 px, secondary 13 px, paths under results 12 px. Rows are 34 px, results with a path 48 px, with a compact setting of 28 px.
+- Corners: panes and sidebar 16, tab bar and search 14, pane header 12, rows 9 px. The window itself keeps the corners Windows 11 gives it, because Windows cuts the acrylic there.
+- Custom title bar with our own minimise, maximise and close buttons. Dragging to an edge and Win+Z must still work.
+- When the theme changes, call Tauri's `setTheme` as well, so Windows makes the acrylic light or dark to match.
+
+---
+
+## 14. Speed targets
+
+Measured on Bekir's laptop, in a release build, plugged in, with Defender on. Use the middle value of five runs and write it in `docs/benchmarks.md` with the date and the Explorer number beside it.
+
+| What | Target |
+|---|---|
+| Open a window while Klarsyn runs in the tray | 150 ms until it can be used |
+| Open the first window after signing in | 1 second |
+| Name search, two letters or more | 50 ms from key press to rows on screen, for 95 of 100 key presses |
+| Folder with 100,000 files | First rows in 300 ms, all of it in 1 second |
+| Scrolling | No dropped frames at 60 Hz |
+| Right-click menu | 50 ms |
+| 20,000 small files to the Recycle Bin | Rows gone at once, done at least 5 times faster than Explorer |
+| Copying 10,000 small files | At least twice as fast as Explorer |
+| Memory | App 250 MB while hidden, including WebView2. Service 150 MB for 1.5 million names |
+
+**How windows open fast.** Klarsyn starts hidden when the user signs in (a setting) and always keeps one ready, hidden window. Opening shows that window and prepares the next. Closing hides. Starting `klarsyn.exe` again passes the folder to the running app through `single-instance` and exits.
+
+Build a small meter into development builds that shows the time from key press to painted rows.
+
+---
+
+## 15. Settings, data and privacy
+
+| What | Where |
+|---|---|
+| Settings, tabs, pinned folders | `%APPDATA%\Klarsyn\settings.json`, with a version number |
+| Text index | `%LOCALAPPDATA%\Klarsyn\text.db` |
+| Logs, kept for 7 days | `%LOCALAPPDATA%\Klarsyn\logs` |
+| Name index and service log | `C:\ProgramData\Klarsyn` |
+
+- **Settings in version 1:** light, dark or follow Windows, glass on or off, language, row height, folders first, show hidden files, show file extensions (on), folders for text search, start with Windows, keys for opening Klarsyn.
+- Logs hold numbers and error codes. File names and search words are written only when the user turns on detailed logging.
+- Klarsyn never contacts the internet. The content security policy in section 5 blocks it in the window as well.
+- A broken settings file is renamed and replaced with the defaults, and the user is told.
+
+---
+
+## 16. Words in the app
+
+All text lives in `locales/en.ts` and `locales/da.ts`. The Danish file has the type of the English one, so a missing line fails the build. Errors say what happened and what to do next.
+
+| When | English | Danish |
+|---|---|---|
+| Index ready | {n} names, up to date | {n} navne, opdateret |
+| First scan | Reading the drive, {p}% done. Some files may be missing from the results until then. | Læser drevet, {p} % færdig. Der kan mangle filer i resultaterne indtil da. |
+| Behind | Catching up on {n} changes | Mangler at indlæse {n} ændringer |
+| Service stopped | The search service isn't running, so only this folder is searched. | Søgetjenesten kører ikke, så der søges kun i denne mappe. |
+| Button | Start it (asks for admin) | Start den (kræver administrator) |
+| No results | No file or folder has "{q}" in its name. | Ingen filer eller mapper har "{q}" i navnet. |
+| Empty folder | This folder is empty. | Mappen er tom. |
+| No access | Windows won't let you open this folder. | Du har ikke adgang til denne mappe. |
+| Drive pulled out | {name} was removed. | {name} er fjernet. |
+| Same name exists | "{name}" is already in this folder. | "{name}" findes allerede i mappen. |
+| Buttons | Replace, Keep both, Skip | Erstat, Behold begge, Spring over |
+| Permanent delete | Delete {n} files permanently? They take up {size} and can't be brought back. | Slet {n} filer permanent? De fylder {size} og kan ikke gendannes. |
+
+Bekir reads the Danish lines before release.
+
+---
+
+## 17. Tests and CI
+
+- **`core`:** the table in section 6, plus `proptest`: for random names and random queries, the index must give the same answer as checking every name one by one. Same for text search with `fold_text` and `glob_contains`.
+- **`winfs`:** real files in a temporary folder inside the sandbox. Cover paths of 300 characters, names such as `nul`, read-only files, files another program holds open, junctions that point upwards, a full disk, and cancelling halfway.
+- **`service`:** the trust test from section 7 on a small virtual NTFS drive made with `diskpart`. Pipe tests as a normal user: a second pipe with the same name must fail, too long messages must be refused, and names from another profile must not come back.
+- **Text files for tests:** a `.docx` with a word cut into pieces, a PDF with words split over lines, a scanned PDF without text, one with a password, a broken one, and a very large text file.
+- **React:** Vitest for selection, keys and the search box, including answers that arrive in the wrong order.
+- **GitHub Actions** on `windows-latest` for every pull request: `npm ci`, `npm run check`, then the service tests. That machine runs as administrator, so the virtual drive works there. If it turns out not to, run the test in a folder on its `C:` drive.
+
+---
+
+## 18. Build phases
+
+One phase at a time, each on its own branch with a pull request. Search comes first because it is the biggest problem and the biggest risk. A phase is finished when every "Done when" line is true and `docs/progress.md` says so with the measured numbers.
+
+### Phase 0: Project and two risk checks
+**Read:** 3, 4, 5, 13, 17
+**Build:** the project, workspace, scripts, CI and an empty glass window. Then two checks: (a) the window with acrylic, own title bar, light and dark, and (b) `klarsyn-service console` that scans `C:` and prints the number of names, the time and the memory used.
+**Done when:**
+- CI is green on GitHub.
+- The window looks right in light and dark, with Windows' transparency effects on and off, and dragging and resizing feel smooth.
+- The scan of Bekir's `C:` finishes and its numbers are in `docs/progress.md`.
+- If either check fails, stop and talk to Bekir before phase 1.
+
+### Phase 1: A name index you can trust
+**Read:** 6, 7, 17
+**Build:** folding, matching, ranking and filters in `core`. Scan, change log, saving and `audit` in `service`. In console mode, typed queries give results.
+**Done when:**
+- Every row in the section 6 table passes, and so do the random tests.
+- `audit C:` finds nothing missing and nothing extra on Bekir's laptop, both right after a scan and after a restart.
+- The virtual drive test is green in CI.
+- Queries of two letters or more take under 30 ms on the real index.
+
+### Phase 2: The search window
+**Read:** 8, 11 (the list), 13, 16
+**Build:** the pipe with all security rules, the search field, the results, opening a file, "Show in folder" (in Explorer for now), the status line, English and Danish. Then a first installer with the service steps from section 8.
+**Done when:**
+- The typing target in section 14 is met.
+- Stopping the service gives the right message and the app keeps working.
+- The pipe tests in section 17 pass.
+- `npm run release` makes an installer, and after installing it search works without an admin terminal.
+
+**From here Bekir can use Klarsyn every day for finding files.**
+
+### Phase 3: Browsing
+**Read:** 11
+**Build:** sidebar with pinned folders and drives, folder lists, back, forward and up, the address field, sorting, icons, live updates, keys.
+**Done when:**
+- The folder and scrolling targets are met.
+- The order matches Explorer's in a test folder with numbers, æ, ø, å and mixed capitals.
+- A file made in Explorer shows up within half a second without moving the list.
+
+### Phase 4: Tabs and two panes
+**Read:** 11 (tabs, panes, keys), 13
+**Done when:**
+- Tabs and panes come back after a restart.
+- Every key in the table works on a Danish keyboard.
+- Search results can be selected, sorted and compared with the other pane.
+
+### Phase 5: File actions and right-click
+**Read:** 12
+**Done when:**
+- A test proves that the sandbox check stops writes outside the sandbox.
+- Copy, move, rename, delete, new folder and undo pass every `winfs` test in section 17.
+- Copy and paste, and drag and drop, work both ways with Explorer.
+- Deleting a folder that holds a junction leaves the junction's target untouched.
+- The right-click menu opens within its target.
+
+**From here Klarsyn can replace Explorer for daily work.** Try it on copies of real files for a week before trusting it with the originals.
+
+### Phase 6: Search inside files
+**Read:** 9
+**Done when:**
+- Every test file in section 17 ends with the right status.
+- The random test for text search passes.
+- Killing the worker in the middle of a file doesn't stop the rest.
+- The app stays smooth while Documents, Desktop and Downloads are read for the first time.
+
+### Phase 7: USB and external drives
+**Read:** 10
+**Done when:**
+- Names on an NTFS drive and on an exFAT stick are found within a minute of plugging in.
+- Windows can eject the drive while Klarsyn is running with a tab open on it.
+- Pulling the drive out gives the message and no errors.
+
+### Phase 8: Speed
+**Read:** 12 (the fast engine), 14
+**Build:** the hidden ready window, tray icon, start with Windows, the fast engine, and a benchmark command that runs our engine and Explorer's on the same files.
+**Done when:**
+- Every target in section 14 is met, or `docs/benchmarks.md` explains why not.
+- The fast engine passes the same safety tests as the normal one.
+
+### Phase 9: Installer and portfolio
+**Read:** 8 (installer), 15, 20
+**Build:** the finished installer, "Open folders and Win+E in Klarsyn" as a setting, the README, a GitHub release.
+**Done when:**
+- Installing, updating over an older version and uninstalling work in a clean virtual machine. Uninstalling leaves no service, no registry keys and no files except the user's own.
+- Turning the Win+E setting on and off again leaves the registry exactly as it was.
+- The README opens with a short recording, then the problem, how it works, the benchmark table and how to build it.
+
+**The Win+E setting.** All of it is under `HKEY_CURRENT_USER\Software\Classes`. Folders: `Folder\shell\open\command` and `Folder\shell\explore\command`. Win+E: `CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\opennewwindow\command`. All three need an empty `DelegateExecute` value next to the command, or Windows ignores it. Save what was there before, put it back when the setting is turned off or Klarsyn is uninstalled, and add `klarsyn.exe --restore-explorer` as an emergency exit. Hand anything that isn't an ordinary folder on to `explorer.exe`.
+
+---
+
+## 19. After version 1
+
+In this order, unless Bekir says otherwise:
+
+1. Preview pane and thumbnails
+2. "Show Windows menu" in the right-click menu, with other programs' entries. Load them in a separate process with a time limit, so a slow or broken one can't hold Klarsyn up
+3. Folder sizes, which the name index can add up without reading the drive again
+4. Eject button, zip and unzip
+5. Network drives, and online status for OneDrive files
+6. Signed installer, automatic updates, winget
+
+---
+
+## 20. Traps
+
+- **Not yet run on Windows.** The matching code, the text index, the colours, the blur and the configuration in this file were tested while writing it. The acrylic window, the service, the pipe and the file engine were not, because that needs a Windows PC. Phases 0 to 2 are there to prove them early. If the acrylic doesn't show, first try without `noRedirectionBitmap`.
+- **Release profile.** Tauri's template puts `[profile.release]` in `src-tauri/Cargo.toml`. In a workspace Cargo ignores it there, so move it to the top `Cargo.toml`.
+- **Panics close the app** in release builds. Return errors instead of using `unwrap` or `expect` outside tests.
+- **Volume paths.** `ntfs-reader` wants exactly `\\.\C:`. With a slash at the end, or as plain `C:`, it says "Access is denied" even for an administrator. Its paths start with `\\.\C:` too, so change them to `C:\` before showing them.
+- **Shell calls need COM.** `IFileOperation`, the "Open with" window and icons need an STA thread with COM started. Never call them on Tauri's main thread.
+- **Defender** checks every file that is opened, so it affects builds, copies and the text index. Measure with it on, because that is how people use their PC.
+- **An "Application Control policy has blocked this file" error from cargo** means Smart App Control is on. It is a security setting, so ask Bekir. Don't change it.
+- **SmartScreen** warns about the installer because it isn't signed. Say so in the README.
+- **The NSIS installer** doesn't need VBSCRIPT. The MSI one does, which is why `targets` is only `nsis`.
+
+---
+
+## Sources
+
+- [Arke's README](https://github.com/Koimsurai/Arke) for how a similar app splits its work, and its delete and folder timings
+- [Everything's FAQ](https://www.voidtools.com/faq/) on reading NTFS, admin rights and following the change log
+- [`ntfs-reader` guides](https://docs.rs/ntfs-reader) for the change log rules in section 7
+- [Tauri configuration](https://v2.tauri.app/reference/config/) and [prerequisites](https://v2.tauri.app/start/prerequisites/)
+- The numbers in sections 6, 9, 11 and 13 come from tests made while writing this file, on a two-core Linux machine. They show that the design works. Measure again on Windows.
