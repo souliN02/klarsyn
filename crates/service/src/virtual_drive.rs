@@ -108,22 +108,32 @@ struct Mess {
 }
 
 impl Mess {
-    fn new(drive: &VirtualDrive) -> Self {
+    /// Starts with some folders and files, all in `root`.
+    fn new(root: PathBuf) -> Self {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos() as u64;
         let seed = std::env::var("KLARSYN_SEED").map_or(now, |seed| seed.parse().unwrap()) | 1;
         println!("To get the same changes again: KLARSYN_SEED={seed}");
-        let root = PathBuf::from(format!(r"\\?\{}\", drive.name));
         // Half of an emoji. Windows allows it, although it isn't text
         let broken = OsString::from_wide(&[0x61, 0xD83D, 0x62]);
         fs::write(root.join(broken), "").unwrap();
-        Self {
+        let mut mess = Self {
             folders: vec![root],
             files: Vec::new(),
             in_use: Vec::new(),
             seed,
+        };
+        (0..300).for_each(|_| mess.make_folder());
+        (0..3_000).for_each(|_| mess.write());
+        mess
+    }
+
+    fn make_folder(&mut self) {
+        let path = self.new_path();
+        if fs::create_dir(&path).is_ok() {
+            self.folders.push(path);
         }
     }
 
@@ -171,12 +181,7 @@ impl Mess {
         }
         match self.below(100) {
             0..32 => self.write(),
-            32..40 => {
-                let path = self.new_path();
-                if fs::create_dir(&path).is_ok() {
-                    self.folders.push(path);
-                }
-            }
+            32..40 => self.make_folder(),
             40..62 => {
                 let (from, to) = (self.any(|mess| &mess.files), self.new_path());
                 self.rename(&from, &to);
@@ -200,7 +205,8 @@ impl Mess {
                     self.files.retain(|file| *file != path);
                 }
             }
-            95..97 => {
+            // Rare, because it takes everything in the folder along
+            95 if self.below(4) == 0 => {
                 let path = self.any(|mess| &mess.folders);
                 if path != self.folders[0] && fs::remove_dir_all(&path).is_ok() {
                     self.files.retain(|file| !file.starts_with(&path));
@@ -264,7 +270,7 @@ fn the_index_of_a_busy_drive_is_complete() {
     make_locked_folder(&saved).unwrap();
     make_locked_folder(&saved).unwrap(); // the second time it is already there
     see_every_folder().unwrap();
-    let mut mess = Mess::new(&virtual_drive);
+    let mut mess = Mess::new(PathBuf::from(format!(r"\\?\{name}\")));
 
     println!("-- Files made just before the scan");
     (0..4_000).for_each(|_| mess.change());
