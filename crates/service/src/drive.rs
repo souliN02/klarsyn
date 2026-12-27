@@ -229,8 +229,8 @@ impl Drive {
                 start.elapsed()
             );
 
-            // Windows writes the file table to the disk some seconds late, and the scan reads the
-            // disk. So the log is read from its oldest change and not from where the scan began.
+            // The library's guide warns that the file table on the disk can be some seconds behind.
+            // So the log is read from its oldest change, and not from where the scan began.
             let mut log = self.log(NextUsn::First)?;
             if log.journal_id() != before.journal_id || log.first_usn() > before.usn {
                 continue; // so much changed during the scan that the log lost some of it
