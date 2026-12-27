@@ -167,17 +167,18 @@ impl Part {
             if !fit_in_order(text, rest, end) {
                 break;
             }
-            let before = text[..start].chars().next_back();
-            if before.is_none_or(|c| !c.is_alphanumeric()) {
-                let at_start = before.is_none();
-                return Some(if at_start {
-                    Fit::NameStart
-                } else {
-                    Fit::WordStart
-                });
+            if start == 0 {
+                return Some(Fit::NameStart);
+            }
+            // Only a letter or digit can start a word. Otherwise "a (1).pdf" would come before
+            // "a.pdf" for everybody who looks for ".pdf"
+            let is_letter = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+            let here = text[start..].chars().next();
+            if is_letter(here) && !is_letter(text[..start].chars().next_back()) {
+                return Some(Fit::WordStart);
             }
             best = Some(Fit::Inside);
-            from = start + text[start..].chars().next().map_or(1, char::len_utf8);
+            from = start + here.map_or(1, char::len_utf8);
         }
         best
     }
