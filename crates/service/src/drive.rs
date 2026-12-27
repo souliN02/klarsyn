@@ -195,6 +195,11 @@ impl Drive {
         println!("Loaded {} names in {:.1?}", index.len(), start.elapsed());
         *self.index_mut() = index;
         self.catch_up(&mut log)?;
+        // The saved index never gets far behind this way, also when the computer is never shut
+        // down properly
+        if log.next_usn() - at > SAVE_AFTER {
+            self.try_to_save();
+        }
         Ok(log)
     }
 
@@ -245,7 +250,15 @@ impl Drive {
         let mut changes = 0;
         loop {
             let page = log.read_sized(PAGE)?;
+            let position = Position {
+                log: log.journal_id(),
+                at: log.next_usn(),
+            };
             if page.caught_up {
+                // An empty log has a position too
+                if self.index().position != position {
+                    self.index_mut().position = position;
+                }
                 self.set_state(State::UpToDate);
                 if changes > 10_000 {
                     println!("Read {changes} changes in {:.1?}", start.elapsed());
@@ -280,10 +293,7 @@ impl Drive {
                     unclear.insert(id);
                 }
             }
-            index.position = Position {
-                log: log.journal_id(),
-                at: log.next_usn(),
-            };
+            index.position = position;
             drop(index);
 
             // Without the lock, because this can take a while and searches must go on

@@ -161,9 +161,14 @@ VS Code and Claude Code always run as a normal user, never as administrator.
 `scripts/dev-service.ps1` builds as a normal user and starts only the finished program as admin, so no build files end up owned by the administrator:
 
 ```powershell
-cargo build -p klarsyn-service
+# Builds the search service and starts it in an admin window. What it prints is also saved in
+# target\service.log. Another command goes after two dashes: npm run service:dev -- audit C:
+$command = if ($args) { "$args" } else { "console" }
+# Optimized, because a development build is far too slow for a whole drive
+cargo build --release -p klarsyn-service
 if ($LASTEXITCODE -ne 0) { exit 1 }
-Start-Process -Verb RunAs -FilePath "$PWD\target\debug\klarsyn-service.exe" -ArgumentList "console"
+$run = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; & '$PWD\target\release\klarsyn-service.exe' $command | Tee-Object '$PWD\target\service.log'"
+Start-Process -Verb RunAs powershell -ArgumentList "-NoProfile", "-Command", $run
 ```
 
 ### src-tauri/tauri.conf.json
@@ -247,6 +252,8 @@ Both files are checked against Tauri's own schema. Three settings are easy to ge
 - `*` is any text and `?` is one character. The part can still sit anywhere in the name.
 - A part with `\` or `/` in it is matched against the whole path.
 - Filters: `ext:pdf,docx`, `kind:folder`, `kind:file`, `in:"C:\School"`, `not:old`. Any other word before a colon is ordinary text.
+  - `ext:` finds only files. `in:School`, without the whole path, is every folder called School.
+  - A filter without a value, such as a lone `ext:`, is skipped, because the rest of it is still being typed.
 - Windows shows some folders under a Danish name, so `Dokumenter` must find `Documents`. The app adds those folders itself by comparing with their display names.
 
 Use these two functions as they are. A search built on them was compared with a plain one-by-one check of 1.5 million names and gave the same answers.
@@ -318,7 +325,7 @@ A prototype of this design searched 1.5 million names on two CPU cores in 1 to 9
 
 1. The name is exactly what was typed (with or without the extension), wherever it is.
 2. Ordinary folders: name starts with it, then a word in the name starts with it, then anywhere.
-3. System and app folders, sorted the same way: `Windows`, `Program Files`, `ProgramData`, `AppData`, `node_modules`, `.git`, `target`.
+3. System and app folders, sorted the same way. At the top of a drive: `Windows`, `Program Files`, `Program Files (x86)`, `ProgramData` and the Recycle Bin (`$Recycle.Bin`). Anywhere: `AppData`, `node_modules`, `.git`, `target`.
 
 Newest first within each step. Group 3 gets its own heading with the number of files in it. Nothing is ever left out of the count.
 
@@ -334,12 +341,12 @@ This section is what makes promise 2 true.
 
 ### Start-up, for each NTFS drive
 
-1. Open the change log (USN journal) and note its position. **This comes before the scan.** Noting it afterwards loses every file made while the scan was running.
+1. Open the change log (USN journal) and note its position **before the scan**.
 2. Scan the file table with `MftScan`. Until it is done it keeps the folder names and 1 KB for every overflow record, which files with many names have. That was 223 MB for the 2.2 million names on Bekir's laptop. `Mft::new` needs about 1 KB per file, so about 2 GB there.
-3. Read the change log from the noted position and apply everything.
-4. Keep following it. Save the index and the position every 10 minutes and when the service stops.
+3. Read the change log **from its oldest change** and apply everything. Starting at the noted position isn't enough: Windows writes the file table to the disk some seconds late and the scan reads the disk, so a file made just before the scan could be in neither. Reading old changes again does no harm, because the last one decides. If the log no longer reaches back to the noted position, more has changed during the scan than it has room for, so scan again.
+4. Keep following it. Save the index and the position after the scan, when the service stops, and every time the log has grown 8 MB. One save is about 170 MB, so saving every 10 minutes would write 1 GB an hour. After a crash the log has everything since the last save.
 
-If an internal drive has no change log (`JournalNotActive`), create one with `fsutil usn createjournal m=67108864 a=8388608 D:`. Without it the index can't stay complete.
+If an internal drive has no change log (`JournalNotActive`), create one with `fsutil usn createjournal m=67108864 a=8388608 D:` and then run `fsutil volume flush D:`, because a new log knows nothing from before. Without a log the index can't stay complete.
 
 After a restart, load the saved index and go on from the saved position (`NextUsn::Custom`). On `JournalIdMismatch` or `JournalEntryDeleted` the log no longer reaches back far enough. Throw the saved index away and scan again.
 
@@ -350,8 +357,9 @@ After a restart, load the saved index and go on from the saved position (`NextUs
 | `FILE_DELETE` with `CLOSE` | Remove by file id. Test for this first, because one record can say both created and deleted |
 | `FILE_CREATE` or `RENAME_NEW_NAME` | Add or update by file id. Don't wait for `CLOSE`, or a download in progress can't be found |
 | `RENAME_OLD_NAME` | Nothing, the new name follows |
-| `HARD_LINK_CHANGE`, or a rename of a file with several names | Read all names of that file again (`OpenFileById`, `FindFirstFileNameW`) |
-| `DATA_*` or `BASIC_INFO_CHANGE` | Mark size and date as old. Read them again when the row is shown, at most every 30 seconds |
+| `HARD_LINK_CHANGE`, or a rename of a file with several names | Read all names of that file again: `OpenFileById`, then `NtQueryInformationFile` with `FileHardLinkInformation`, which gives every name with the id of its folder. `FindFirstFileNameW` needs a path first |
+| Anything about a file that isn't in the index | Add it, and read all its names. The scan missed it |
+| `DATA_*` or `BASIC_INFO_CHANGE` | Mark size and date as old. Read them again when the row is shown, at most every 30 seconds. For `DATA_*`, take the date from the record, or a file that was just edited is sorted by its old date |
 
 Leave out the reserved records and everything under `$Extend`. Windows moves some deleted files there under random names.
 
@@ -361,9 +369,9 @@ The service always knows which of these it is in, and the window always shows it
 
 ### The trust test
 
-`klarsyn-service audit C:` lists the whole drive the ordinary way, folder by folder, and compares it with the index. Files that changed during the run are checked a second time. It passes when nothing is missing and nothing is extra. Every difference is printed with its path.
+`klarsyn-service audit C:` lists the whole drive the ordinary way, folder by folder, and compares it with the index. Files that changed during the run are checked again. It passes when nothing is missing, nothing is extra, and every folder could be opened. Every difference is printed with its path. Some folders are closed even to administrators, so it uses their right to make backups (`SeBackupPrivilege`), which only gives access for reading.
 
-Run it at the end of phase 1, after a restart, and before every release. CI runs the same test on a small virtual drive after 10,000 random creates, renames, moves and deletes.
+Run it at the end of phase 1, after a restart, and before every release. CI runs the same test on a small virtual drive after 10,000 random creates, renames, moves and deletes. It also damages the index on purpose, to see that the test notices.
 
 ---
 
@@ -825,7 +833,7 @@ Bekir reads the Danish lines before release.
 - **`service`:** the trust test from section 7 on a small virtual NTFS drive made with `diskpart`. Pipe tests as a normal user: a second pipe with the same name must fail, too long messages must be refused, and names from another profile must not come back.
 - **Text files for tests:** a `.docx` with a word cut into pieces, a PDF with words split over lines, a scanned PDF without text, one with a password, a broken one, and a very large text file.
 - **React:** Vitest for selection, keys and the search box, including answers that arrive in the wrong order.
-- **GitHub Actions** on `windows-latest` for every pull request: `npm ci`, `npm run check`, then the service tests. That machine runs as administrator, so the virtual drive works there. If it turns out not to, run the test in a folder on its `C:` drive.
+- **GitHub Actions** on `windows-latest` for every pull request, with two jobs side by side: `npm ci` with `npm run check`, and the virtual drive test (`cargo test -p klarsyn-service -- --ignored`). That machine runs as administrator, so the virtual drive works there. On a normal computer that test is skipped.
 
 ---
 

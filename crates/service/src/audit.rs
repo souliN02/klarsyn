@@ -143,6 +143,11 @@ pub fn audit(drive: &Drive, log: &mut Journal) -> Result<Report, Error> {
         };
         list.push(shown(path));
     }
+    // A folder that was just being deleted can't be opened either
+    closed.retain(|path| match fs::read_dir(full_path(drive, path)) {
+        Err(error) => error.kind() != io::ErrorKind::NotFound,
+        Ok(_) => true,
+    });
     report.closed = closed.iter().map(shown).collect();
     Ok(report)
 }
