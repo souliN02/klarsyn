@@ -133,15 +133,13 @@ Rust was not installed on Bekir's laptop when this was written, so start here.
    node --version       # an LTS version, 22.12 or newer
    ```
 3. **VS Code extensions:** rust-analyzer, Tauri, Even Better TOML, CodeLLDB, Tailwind CSS IntelliSense, Biome.
-4. **The project.** The quotes around `"--"` matter in PowerShell.
+4. **The project.** On Bekir's laptop the folder is called `fileExplorer`. Only the repo is called `klarsyn`.
    ```powershell
-   npm create tauri-app@latest klarsyn "--" --template react-ts --manager npm --identifier dk.bekir.klarsyn --yes
-   cd klarsyn
-   git init
    npm install
    npm run tauri dev
    ```
-5. Put `CLAUDE.md` and `INSTRUCTIONS.md` in the `klarsyn` folder, and `klarsyn-look.png` in it as `docs/look.png`.
+   Never run `create-tauri-app` in this folder. It deletes everything in the folder it is given, apart from `.git`.
+5. Save `klarsyn-look.png` as `docs/look.png`.
 
 VS Code and Claude Code always run as a normal user, never as administrator.
 
