@@ -1,0 +1,34 @@
+{
+  "name": "klarsyn",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "build:all": "cargo build --release -p klarsyn-service && npm run build",
+    "tauri": "tauri",
+    "service:dev": "powershell -ExecutionPolicy Bypass -File scripts/dev-service.ps1",
+    "test": "vitest run && cargo test --workspace",
+    "check": "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && biome check . && tsc --noEmit && npm run test",
+    "release": "tauri build --features real-files --config src-tauri/tauri.release.conf.json"
+  },
+  "dependencies": {
+    "@phosphor-icons/react": "^2.1.10",
+    "@tauri-apps/api": "^2.13.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.12",
+    "@tailwindcss/vite": "^4.3.5",
+    "@tauri-apps/cli": "^2.13.1",
+    "@types/react": "^19.1.8",
+    "@types/react-dom": "^19.1.6",
+    "@vitejs/plugin-react": "^6.4.0",
+    "tailwindcss": "^4.3.5",
+    "typescript": "~7.1.2",
+    "vite": "^8.4.6",
+    "vitest": "^5.1.2"
+  }
+}
