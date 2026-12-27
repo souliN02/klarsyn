@@ -346,7 +346,7 @@ This section is what makes promise 2 true.
 3. Read the change log **from its oldest change** and apply everything. Starting at the noted position isn't enough: Windows writes the file table to the disk some seconds late and the scan reads the disk, so a file made just before the scan could be in neither. Reading old changes again does no harm, because the last one decides. If the log no longer reaches back to the noted position, more has changed during the scan than it has room for, so scan again.
 4. Keep following it. Save the index and the position after the scan, when the service stops, and every time the log has grown 8 MB. One save is about 170 MB, so saving every 10 minutes would write 1 GB an hour. After a crash the log has everything since the last save.
 
-If an internal drive has no change log (`JournalNotActive`), create one with `fsutil usn createjournal m=67108864 a=8388608 D:` and then run `fsutil volume flush D:`, because a new log knows nothing from before. Without a log the index can't stay complete.
+If an internal drive has no change log (`JournalNotActive`), create one with `fsutil usn createjournal m=67108864 a=8388608 D:` and then run `fsutil volume flush D:`, because a new log knows nothing from before. Without a log the index can't stay complete. Windows gives a small drive less than it was asked for: 1 MB on a drive of 1 GB. The log then often doesn't reach back to the saved index, but such a drive is scanned again in a second.
 
 After a restart, load the saved index and go on from the saved position (`NextUsn::Custom`). On `JournalIdMismatch` or `JournalEntryDeleted` the log no longer reaches back far enough. Throw the saved index away and scan again.
 
