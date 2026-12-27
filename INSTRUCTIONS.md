@@ -335,7 +335,7 @@ This section is what makes promise 2 true.
 ### Start-up, for each NTFS drive
 
 1. Open the change log (USN journal) and note its position. **This comes before the scan.** Noting it afterwards loses every file made while the scan was running.
-2. Scan the file table with `MftScan`. It needs a few MB, where `Mft::new` needs about 1 KB per file.
+2. Scan the file table with `MftScan`. Until it is done it keeps the folder names and 1 KB for every overflow record, which files with many names have. That was 223 MB for the 2.2 million names on Bekir's laptop. `Mft::new` needs about 1 KB per file, so about 2 GB there.
 3. Read the change log from the noted position and apply everything.
 4. Keep following it. Save the index and the position every 10 minutes and when the service stops.
 
