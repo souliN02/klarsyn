@@ -1,39 +1,41 @@
 @import "tailwindcss" source("./");
+@import "@fontsource-variable/inter";
 
+/* All colours are from docs/look.png. INSTRUCTIONS.md section 13 has the contrast they must keep */
 :root {
   color-scheme: light;
-  --ink: #0f1f1b;
-  --ink-2: #40524d;
-  --accent: #07604c;
+  --ink: #1a1517;
+  --ink-2: #54494c;
+  --accent: #b3141c;
   --on-accent: #ffffff;
   --danger: #a11e17;
-  --folder: #1f8f74;
-  --body-tint: rgb(214 230 225 / 0.35);
+  --folder: #c8232b;
+  --body-tint: rgb(255 255 255 / 0.32);
   --sheet: rgb(255 255 255 / 0.84);
-  --glass: rgb(255 255 255 / 0.6);
-  --edge: rgb(8 88 70 / 0.2);
+  --glass: rgb(255 255 255 / 0.64);
+  --edge: rgb(80 20 28 / 0.16);
   --shine: rgb(255 255 255 / 0.85);
-  --row-hover: rgb(8 88 70 / 0.06);
-  --row-on: rgb(7 96 76 / 0.14);
+  --row-hover: rgb(60 30 34 / 0.06);
+  --row-on: rgb(179 20 28 / 0.11);
   --mark: #ffe27a;
   --mark-ink: #2b2200;
 }
 
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --ink: #edf6f3;
-  --ink-2: #afc1bc;
-  --accent: #6fe3c4;
-  --on-accent: #06251d;
+  --ink: #f6f3f4;
+  --ink-2: #b8b0b2;
+  --accent: #f63c41;
+  --on-accent: #1d0405;
   --danger: #ffa094;
-  --folder: #4cc7a6;
-  --body-tint: rgb(8 18 16 / 0.45);
-  --sheet: rgb(14 22 20 / 0.82);
-  --glass: rgb(28 40 38 / 0.68);
-  --edge: rgb(150 240 214 / 0.22);
-  --shine: rgb(255 255 255 / 0.16);
-  --row-hover: rgb(150 240 214 / 0.07);
-  --row-on: rgb(111 227 196 / 0.18);
+  --folder: #e8343a;
+  --body-tint: rgb(0 0 0 / 0.76);
+  --sheet: rgb(3 3 4 / 0.87);
+  --glass: rgb(17 17 20 / 0.8);
+  --edge: rgb(255 180 190 / 0.18);
+  --shine: rgb(255 255 255 / 0.12);
+  --row-hover: rgb(255 255 255 / 0.07);
+  --row-on: rgb(246 60 65 / 0.25);
   --mark: #f2c94c;
   --mark-ink: #2b2200;
 }
@@ -41,14 +43,14 @@
 /* Windows' "Transparency effects" is off. Use the same values when our own glass setting is off */
 @media (prefers-reduced-transparency: reduce) {
   :root {
-    --body-tint: #eef3f1;
+    --body-tint: #f0ecec;
     --sheet: #ffffff;
     --glass: #ffffff;
   }
   :root[data-theme="dark"] {
-    --body-tint: #121b19;
-    --sheet: #0e1614;
-    --glass: #1c2826;
+    --body-tint: #171516;
+    --sheet: #060506;
+    --glass: #1b191b;
   }
 }
 
@@ -70,10 +72,90 @@
   --color-row-on: var(--row-on);
   --color-mark: var(--mark);
   --color-mark-ink: var(--mark-ink);
+
+  /* The sizes in section 13 */
+  --font-sans: "Inter Variable", "Segoe UI Variable", "Segoe UI", sans-serif;
+  --text-*: initial;
+  --text-name: 14px;
+  --text-second: 13px;
+  --text-path: 12px;
+  --radius-*: initial;
+  --radius-pane: 16px;
+  --radius-control: 14px;
+  --radius-header: 12px;
+  --radius-row: 9px;
+  --radius-mark: 3px;
 }
 
-html,
-body,
-#root {
-  height: 100%;
+@utility glass {
+  background: var(--glass);
+  border: 1px solid var(--edge);
+  box-shadow:
+    inset 0 1px var(--shine),
+    0 4px 14px rgb(0 0 0 / 0.08);
+}
+
+/* Only on a pane header, a menu or a dialog. On anything repeated this would be far too slow */
+@utility glass-over-content {
+  background: color-mix(in srgb, var(--glass) 75%, transparent);
+  backdrop-filter: url(#frost) saturate(1.6);
+}
+
+/* On the box that scrolls, so rows fade before they reach the gap above the header */
+@utility pane-scroll {
+  mask-image: linear-gradient(to bottom, transparent 0 6px, rgb(0 0 0 / 0.7) 16px 44px, #000 54px);
+}
+
+/* In a layer, so a component can still choose something else */
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    font-size: var(--text-name);
+    line-height: 20px;
+    color: var(--ink);
+    /* This is a program and not a page, so only what is typed can be selected */
+    user-select: none;
+    cursor: default;
+    overflow: hidden;
+  }
+
+  /* Light letters on black look heavier than dark ones on white */
+  :root[data-theme="dark"] body {
+    font-weight: 370;
+  }
+
+  /* As wide as the gap beside a pane header, so the rows line up with it */
+  ::-webkit-scrollbar {
+    width: 8px;
+  }
+  ::-webkit-scrollbar-thumb {
+    min-height: 32px;
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--ink-2) 45%, transparent);
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: color-mix(in srgb, var(--ink-2) 75%, transparent);
+  }
+  ::-webkit-scrollbar-track {
+    margin-block: 50px 6px;
+  }
+
+  ::selection {
+    background: var(--row-on);
+  }
+
+  input {
+    caret-color: var(--accent);
+    accent-color: var(--accent);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
 }

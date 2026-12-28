@@ -14,7 +14,9 @@
     "release": "tauri build --features real-files --config src-tauri/tauri.release.conf.json"
   },
   "dependencies": {
+    "@fontsource-variable/inter": "^6.0.1",
     "@phosphor-icons/react": "^2.1.10",
+    "@tanstack/react-virtual": "^3.15.4",
     "@tauri-apps/api": "^2.13.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
