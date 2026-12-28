@@ -1,0 +1,44 @@
+name: Installer
+
+# Building the installer takes long, so this only runs for changes that can break it
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - crates/**
+      - src-tauri/**
+      - scripts/test-installer.ps1
+      - .github/workflows/installer.yml
+      - Cargo.lock
+
+permissions:
+  contents: read
+
+# A newer push makes the older run useless
+concurrency:
+  group: installer-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  installer:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: installer-${{ hashFiles('Cargo.lock') }}
+      - run: npm ci
+      - run: npm run release
+      - run: ./scripts/test-installer.ps1
+      - uses: actions/upload-artifact@v7
+        with:
+          name: installer
+          path: target/release/bundle/nsis/*-setup.exe
