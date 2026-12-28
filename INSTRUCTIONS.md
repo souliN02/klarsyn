@@ -338,7 +338,7 @@ Search on every key press, with no built-in delay. Each query has a rising numbe
 - **A list with rows stays as it was found.** The service keeps the order of everything it found, so nobody who scrolls misses a file or sees one twice while files change. A file that is gone by then leaves an empty row that says so.
 - **What isn't final is searched again every second:** an empty result, and everything that was found while the index wasn't complete.
 - **The typed part of a name is marked,** by the same rules as the search, so `kokken` marks `Køkken`. Only the first place of each part.
-- **A list shows at most 300,000 rows** and says so at the end. The count is always the real one. Browsers can't place things exactly below 16.7 million pixels.
+- **A list shows at most 300,000 rows** and says so at the end. The count is always the real one. In a taller list than 16.7 million pixels, browsers no longer place things exactly.
 
 ---
 
@@ -419,6 +419,7 @@ Every question gets one answer, in the same order. The app and the service send 
   ; program that is already in the chosen folder could be anybody's
   nsExec::Exec '"$SYSDIR\net.exe" stop KlarsynSearch'
   Pop $0
+  Sleep 1000 ; the program itself ends a moment later, and until then it can't be replaced
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
@@ -433,6 +434,7 @@ Every question gets one answer, in the same order. The app and the service send 
 !macro NSIS_HOOK_PREUNINSTALL
   nsExec::Exec '"$INSTDIR\klarsyn-service.exe" uninstall'
   Pop $0
+  Sleep 1000
 !macroend
 ```
 
@@ -752,7 +754,7 @@ The see-through values were worked out for the worst wallpaper: pure black in li
 - Text on glass uses `--ink` only. `--ink-2` is too weak there in light mode (3.4).
 - On a selected row, `--ink-2` becomes `--ink`.
 - `--danger` is red as well, so a dangerous button always says in words what it does.
-- In dark mode text has the weight 370 instead of 400, because light letters on black look heavier.
+- File names have the weight 450 and other text 400. In dark mode that is 410 and 370, because light letters on black look heavier.
 
 ### Glass that floats over our own content
 

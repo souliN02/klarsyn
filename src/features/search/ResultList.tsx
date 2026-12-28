@@ -8,7 +8,7 @@ import { HEADING, layout, ROW } from "./layout";
 import type { Search, View } from "./search";
 
 /** The header floats over the rows, so the first ones start below it. */
-const UNDER_HEADER = 58;
+const UNDER_HEADER = 55;
 const MARGIN = 8;
 
 export const rowId = (row: number) => `result-${row}`;
@@ -142,7 +142,7 @@ const Result = memo(function Result(props: ResultProps) {
       onMouseDown={(event) => event.preventDefault()}
       onClick={() => onSelect(row)}
       onDoubleClick={() => item && onOpen(item)}
-      className={`group absolute right-0 left-2 grid grid-cols-[20px_minmax(0,1fr)_28px_96px_72px] items-start gap-x-2.5 rounded-row px-3 pt-1.5 ${isSelected ? "bg-row-on" : "hover:bg-row-hover"}`}
+      className={`group absolute right-0 left-2 grid grid-cols-[20px_minmax(0,1fr)_28px_96px_72px] items-start gap-x-2.5 rounded-row px-3 pt-[7px] ${isSelected ? "bg-row-on" : "hover:bg-row-hover"}`}
     >
       {item === undefined && (
         <span className="col-start-2 mt-1 h-3 w-2/5 rounded-mark bg-row-hover" />
@@ -152,7 +152,7 @@ const Result = memo(function Result(props: ResultProps) {
         <>
           <FileIcon name={item.name} isFolder={item.is_folder} />
           <div className="min-w-0">
-            <div className="truncate">
+            <div className="truncate font-name leading-4.5">
               <Marked name={item.name} marks={item.marks} />
             </div>
             <div className={`truncate text-path leading-4 ${isSelected ? "" : "text-ink-2"}`}>
@@ -195,7 +195,7 @@ function Marked({ name, marks }: Pick<Item, "name" | "marks">) {
     end = to;
     return [
       before,
-      <mark key={from} className="rounded-mark bg-mark text-mark-ink">
+      <mark key={from} className="-mx-px rounded-mark bg-mark px-px text-mark-ink">
         {name.slice(from, to)}
       </mark>,
     ];

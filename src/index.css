@@ -74,6 +74,7 @@
   --color-mark-ink: var(--mark-ink);
 
   /* The sizes in section 13 */
+  --font-weight-name: var(--name-weight);
   --font-sans: "Inter Variable", "Segoe UI Variable", "Segoe UI", sans-serif;
   --text-*: initial;
   --text-name: 14px;
@@ -125,7 +126,11 @@
   }
 
   /* Light letters on black look heavier than dark ones on white */
-  :root[data-theme="dark"] body {
+  :root {
+    --name-weight: 450;
+  }
+  :root[data-theme="dark"] {
+    --name-weight: 410;
     font-weight: 370;
   }
 
