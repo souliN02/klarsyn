@@ -1,6 +1,6 @@
 //! Every name on one drive, kept in memory so that a search never touches the disk.
 
-use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 
 use crate::fold::{ascii_spellings, fold_name};
 
@@ -92,6 +92,8 @@ pub struct Index {
     /// What `in_system_folder` has found out so far.
     pub(crate) system: Vec<AtomicU8>,
     pub(crate) gone: usize,
+    /// Another number for every index, and for the same one after its entries got other numbers.
+    pub(crate) numbering: u64,
 }
 
 /// The place of a file in the drive's file table. The rest of the id counts how often that place
@@ -116,6 +118,11 @@ fn push_name(text: &mut String, name: &str) {
     text.push('\0');
 }
 
+fn new_numbering() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_add(1, Relaxed)
+}
+
 fn offset(text: &str) -> Result<u32, Full> {
     u32::try_from(text.len()).map_err(|_| Full)
 }
@@ -125,6 +132,7 @@ impl Index {
     pub fn new(drive: &str) -> Self {
         let mut index = Self {
             start: vec![0],
+            numbering: new_numbering(),
             ..Self::default()
         };
         let top = Details {
@@ -448,6 +456,7 @@ impl Index {
         self.spelled_start.clear();
         self.spelled_entry.clear();
         self.gone = 0;
+        self.numbering = new_numbering();
         (0..self.id.len()).try_for_each(|entry| self.link(entry))
     }
 }

@@ -2,14 +2,18 @@
 // Clippy's own exception for tests skips the helper functions in this file
 #![allow(clippy::unwrap_used)]
 
-use klarsyn_core::{Details, Index, Position, Query, ROOT, Results};
+use klarsyn_core::{Details, Index, Position, Query, ROOT, Results, search};
 
 const FOLDER: u32 = 0x10;
 
 /// A drive with these paths on it. A path that ends in `\` is a folder, and folders come before
 /// what is in them. Each file is newer than the one before it.
 fn drive(paths: &[&str]) -> Index {
-    let mut index = Index::new("C:");
+    drive_called("C:", paths)
+}
+
+fn drive_called(name: &str, paths: &[&str]) -> Index {
+    let mut index = Index::new(name);
     let mut folders = vec![(String::new(), ROOT)];
     for (number, path) in paths.iter().enumerate() {
         let id = 1 << 48 | (number as u64 + 100);
@@ -268,6 +272,170 @@ fn the_order_of_the_results() {
     finds_in_order(&index, "budget", &["husbudget budget.csv", "husbudget.csv"]);
     finds_in_order(&index, "kokken", &["Køkken.pdf", "Mit køkken.pdf"]);
     finds_in_order(&index, "ko", &["Køkken.pdf", "Mit køkken.pdf"]);
+}
+
+#[test]
+fn what_is_in_a_hidden_folder_is_not_even_counted() {
+    let index = drive(&[
+        "Users\\",
+        "Users\\Soren\\",
+        "Users\\Soren\\Secret\\",
+        "Users\\Soren\\Secret\\a.txt",
+        "Users\\Søren\\",
+        "Users\\Søren\\b.txt",
+        "Users\\Sorensen\\",
+        "Users\\Sorensen\\c.txt",
+        "$Recycle.Bin\\",
+        "$Recycle.Bin\\S-1-5-21-7-1002\\",
+        "$Recycle.Bin\\S-1-5-21-7-1002\\d.txt",
+        "$Recycle.Bin\\S-1-5-21-7-100\\",
+        "$Recycle.Bin\\S-1-5-21-7-100\\e.txt",
+    ]);
+    let find = |typed: &str| {
+        let mut query = Query::parse(typed);
+        query.hide("C:\\Users\\soren");
+        query.hide("$Recycle.Bin\\S-1-5-21-7-1002");
+        let results = index.search(&query, 100);
+        assert_eq!(results.total, results.rows.len(), "typed: {typed}");
+        let mut found: Vec<String> = paths(&results).iter().map(|&path| path.into()).collect();
+        found.sort_unstable();
+        found
+    };
+    let visible = [
+        "$Recycle.Bin\\S-1-5-21-7-100\\e.txt",
+        "Users\\Sorensen\\c.txt",
+        "Users\\Søren\\b.txt",
+    ];
+    assert_eq!(find(".txt"), visible);
+    assert_eq!(find("ext:txt in:Users"), visible[1..]);
+    // Asking for the folder itself doesn't open it, but everybody can see that it is there
+    for typed in ["secret", "in:Soren a", "in:Secret", "soren\\secret"] {
+        assert_eq!(find(typed), [""; 0], "typed: {typed}");
+    }
+    assert_eq!(find("\"soren\" not:sorens not:ø"), ["Users\\Soren"]);
+}
+
+#[test]
+fn marks_show_why_a_name_was_found() {
+    let marked = |typed: &str, name: &str| -> Vec<String> {
+        let marks = Query::parse(typed).marks(name).into_iter();
+        marks.map(|mark| name[mark].to_owned()).collect()
+    };
+    let decomposed = "A\u{30a}rhus rejse.md";
+    for (typed, name, expected) in [
+        ("budget", "Budget 2026.xlsx", &["Budget"][..]),
+        ("budget", "husholdningsbudget.csv", &["budget"]),
+        ("kokken", "Køkken.pdf", &["Køkken"]),
+        ("koek", "Mit KØKKEN.pdf", &["KØK"]),
+        ("køkken cafe", "Køkken på café.txt", &["Køkken", "café"]),
+        ("arhus", decomposed, &["A\u{30a}rhus"]),
+        ("aarhus", "Århus.docx", &["Århus"]),
+        (
+            "final rapport",
+            "rapport-2026_final(2).docx",
+            &["rapport", "final"],
+        ),
+        ("*.pdf", "Budget.PDF", &[".PDF"]),
+        ("uge ?.md", "Uge 10.md", &["Uge", "0.md"]),
+        // Overlapping parts are one mark
+        ("bud udget get", "budget", &["budget"]),
+        // Nothing of these was typed as a part of the name
+        ("ext:pdf kind:file not:old in:School", "new.pdf", &[]),
+        ("school\\new", "new.pdf", &[]),
+        ("*", "new.pdf", &[]),
+        ("", "new.pdf", &[]),
+    ] {
+        assert_eq!(marked(typed, name), expected, "{typed} in {name}");
+    }
+}
+
+#[test]
+fn several_drives_are_one_list() {
+    let c = drive(&[
+        "note 1.txt",
+        "Windows\\",
+        "Windows\\note.txt",
+        "my note.txt",
+    ]);
+    let d = drive_called("D:", &["note 2.txt", "a\\", "a\\note 3.txt", "keynote.txt"]);
+    let drives = [&c, &d];
+    let mut hits = search(&drives, &Query::parse("note not:key"), || false).unwrap();
+    assert_eq!((hits.total(), hits.in_system_folders()), (5, 0));
+    let mut read = |page| {
+        let rows = hits.rows(&drives, page).unwrap();
+        let rows = rows.into_iter().map(|row| row.unwrap());
+        rows.map(|row| (row.drive, row.path)).collect::<Vec<_>>()
+    };
+    let expected = [
+        (0, "C:\\Windows\\note.txt".into()), // exactly that
+        (1, "D:\\a\\note 3.txt".into()),
+        (0, "C:\\note 1.txt".into()), // as old as the next one
+        (1, "D:\\note 2.txt".into()),
+        (0, "C:\\my note.txt".into()),
+    ];
+    assert_eq!(read(0..2), expected[..2]);
+    assert_eq!(read(2..99), expected[2..]);
+    assert_eq!(read(0..99), expected);
+    assert_eq!(read(99..100), []);
+
+    assert!(search(&drives, &Query::parse("note"), || true).is_none());
+    assert_eq!(
+        search(&[], &Query::parse("note"), || false)
+            .unwrap()
+            .total(),
+        0
+    );
+}
+
+#[test]
+fn a_list_stays_the_same_while_files_change() {
+    let names: Vec<String> = (0..50).map(|number| format!("{number}.txt")).collect();
+    let mut index = drive(&names.iter().map(|name| &**name).collect::<Vec<_>>());
+    let id = |index: &Index, name: &str| index.names().find(|n| n.name == name).unwrap().id;
+    let mut hits = search(&[&index], &Query::parse(".txt"), || false).unwrap();
+    let mut read = |index: &Index, page| {
+        let rows = hits.rows(&[index], page)?.into_iter();
+        let names = rows.map(|row| Some(row?.path.strip_prefix("C:\\")?.to_owned()));
+        Some(names.collect::<Vec<_>>())
+    };
+    let name = |number: usize| Some(format!("{number}.txt"));
+    assert_eq!(read(&index, 0..2), Some(vec![name(49), name(48)]));
+
+    // A new file, a deleted one and one with a new date leave all the others where they are
+    index
+        .add(9 << 48 | 9, ROOT, "new.txt", Details::default())
+        .unwrap();
+    index.remove(id(&index, "46.txt"));
+    let newest = Details {
+        modified: 99,
+        ..Details::default()
+    };
+    index.set_details(id(&index, "0.txt"), newest);
+    assert_eq!(read(&index, 2..5), Some(vec![name(47), None, name(45)]));
+    assert_eq!(read(&index, 49..60), Some(vec![name(0)]));
+
+    // After so many are gone the entries get other numbers, and the old ones mean nothing
+    (1..9).for_each(|number| index.remove(id(&index, &format!("{number}.txt"))));
+    assert_eq!(read(&index, 0..2), None);
+    // Just as after a new scan
+    assert_eq!(read(&drive(&["a.txt"]), 0..2), None);
+}
+
+#[test]
+fn a_row_moves_when_its_date_was_read_again() {
+    let mut index = drive(&["a.txt", "b.txt", "c.txt", "d.txt"]);
+    let mut hits = search(&[&index], &Query::parse(".txt"), || false).unwrap();
+    let mut read = |index: &Index| {
+        hits.sort_again(&[index], 2);
+        let rows = hits.rows(&[index], 0..2).unwrap().into_iter().flatten();
+        rows.map(|row| row.path.replace("C:\\", ""))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(read(&index), ["d.txt", "c.txt"]);
+    // It turns out to be older than all the others, so another one takes its place
+    let d = index.names().find(|name| name.name == "d.txt").unwrap().id;
+    index.set_details(d, Details::default());
+    assert_eq!(read(&index), ["c.txt", "b.txt"]);
 }
 
 #[test]

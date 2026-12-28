@@ -1,6 +1,6 @@
 //! Comparing a query with every name in the index, and putting the best ones first.
 
-use std::{collections::BinaryHeap, ops::Range, sync::atomic::AtomicU8};
+use std::{ops::Range, sync::atomic::AtomicU8};
 
 use memchr::memmem::Finder;
 use rayon::prelude::*;
@@ -25,6 +25,8 @@ pub struct Results {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
+    /// Which of the searched drives it is on.
+    pub drive: usize,
     pub id: u64,
     pub path: String,
     pub is_folder: bool,
@@ -34,104 +36,150 @@ pub struct Row {
 }
 
 /// The order of the results. The best group is the smallest number.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Rank {
     group: u8,
     /// Newest first.
     age: u32,
+    drive: u8,
     entry: u32,
 }
 
 /// The first of the groups for system folders.
 const SYSTEM: u8 = 4;
 
-#[derive(Default)]
-struct Found {
-    total: usize,
+/// Everything that a search found. It stays the same while files change, so nobody who scrolls
+/// through it misses a file or sees one twice.
+#[derive(Debug, Default)]
+pub struct Hits {
+    ranks: Vec<Rank>,
+    /// The best ones are in order, up to here.
+    sorted: usize,
     in_system_folders: usize,
-    /// The best ones so far, with the worst of them on top.
-    best: BinaryHeap<Rank>,
+    /// Which numbering of the entries `ranks` goes by, for every drive.
+    numbering: Vec<u64>,
 }
 
-impl Found {
-    fn add(&mut self, rank: Rank, limit: usize) {
-        self.total += 1;
-        self.in_system_folders += usize::from(rank.group >= SYSTEM);
-        self.keep(rank, limit);
+/// Finds everything that fits on these drives. Gives up when `is_old` says that nobody waits for
+/// the answer any more.
+pub fn search(drives: &[&Index], query: &Query, is_old: impl Fn() -> bool + Sync) -> Option<Hits> {
+    let mut ranks = Vec::new();
+    let searched = if query.is_empty() { &[] } else { drives };
+    for (drive, index) in searched.iter().enumerate() {
+        let search = Search::new(index, drive as u8, query);
+        let batches = (0..index.id.len().div_ceil(BATCH)).into_par_iter();
+        ranks.par_extend(batches.flat_map_iter(|batch| {
+            let mut ranks = Vec::new();
+            if !is_old() {
+                // The first entry is the drive itself
+                let first = (batch * BATCH).max(1);
+                let entries = first..index.id.len().min((batch + 1) * BATCH);
+                search.candidates(entries, |entry| ranks.extend(search.rank(entry)));
+            }
+            ranks
+        }));
+        search.spelled_candidates(|entry| ranks.extend(search.rank(entry)));
+        if is_old() {
+            return None;
+        }
+    }
+    let in_system_folders = ranks.iter().filter(|rank| rank.group >= SYSTEM).count();
+    Some(Hits {
+        ranks,
+        sorted: 0,
+        in_system_folders,
+        numbering: drives.iter().map(|index| index.numbering).collect(),
+    })
+}
+
+impl Hits {
+    pub fn total(&self) -> usize {
+        self.ranks.len()
     }
 
-    fn keep(&mut self, rank: Rank, limit: usize) {
-        if self.best.len() < limit {
-            self.best.push(rank);
-        } else if let Some(mut worst) = self.best.peek_mut()
-            && rank < *worst
-        {
-            *worst = rank;
+    /// How many come last, under their own heading, because they are in a system folder.
+    pub fn in_system_folders(&self) -> usize {
+        self.in_system_folders
+    }
+
+    /// The rows in this part of the list, with nothing where a file is gone by now. `None` when
+    /// the search must be done again, because a drive gave its entries other numbers.
+    pub fn rows(&mut self, drives: &[&Index], wanted: Range<usize>) -> Option<Vec<Option<Row>>> {
+        if !self.is_about(drives) {
+            return None;
+        }
+        let end = wanted.end.min(self.ranks.len());
+        self.sort(end);
+        let ranks = &self.ranks[wanted.start.min(end)..end];
+        Some(ranks.iter().map(|rank| row(drives, *rank)).collect())
+    }
+
+    /// Moves the first rows to the right place after their dates were read again.
+    pub fn sort_again(&mut self, drives: &[&Index], first: usize) {
+        if !self.is_about(drives) {
+            return;
+        }
+        for rank in self.ranks.iter_mut().take(first) {
+            let age = age(drives[usize::from(rank.drive)], rank.entry as usize);
+            if rank.age != age {
+                rank.age = age;
+                self.sorted = 0;
+            }
         }
     }
 
-    fn join(mut self, other: Self, limit: usize) -> Self {
-        self.total += other.total;
-        self.in_system_folders += other.in_system_folders;
-        other
-            .best
-            .into_iter()
-            .for_each(|rank| self.keep(rank, limit));
-        self
+    fn is_about(&self, drives: &[&Index]) -> bool {
+        let now = drives.iter().map(|index| index.numbering);
+        now.eq(self.numbering.iter().copied())
     }
+
+    /// Whoever types only needs the first rows, and those are found without sorting a million
+    /// others. The rest is sorted when somebody scrolls that far.
+    fn sort(&mut self, end: usize) {
+        if end <= self.sorted {
+            return;
+        }
+        if self.sorted > 0 || end == self.ranks.len() {
+            self.ranks[self.sorted..].par_sort_unstable();
+            self.sorted = self.ranks.len();
+        } else {
+            self.ranks.select_nth_unstable(end);
+            self.ranks[..end].par_sort_unstable();
+            self.sorted = end;
+        }
+    }
+}
+
+fn age(index: &Index, entry: usize) -> u32 {
+    u32::MAX - index.modified[entry]
+}
+
+fn row(drives: &[&Index], rank: Rank) -> Option<Row> {
+    let drive = usize::from(rank.drive);
+    let (index, entry) = (drives[drive], rank.entry as usize);
+    if index.id[entry] == GONE {
+        return None;
+    }
+    Some(Row {
+        drive,
+        id: index.id[entry],
+        path: index.path(entry)?,
+        is_folder: index.is_folder(entry),
+        details: index.details_at(entry),
+        in_system_folder: rank.group >= SYSTEM,
+    })
 }
 
 impl Index {
     /// Finds everything that fits, and gives back the best `limit` of them.
     pub fn search(&self, query: &Query, limit: usize) -> Results {
-        if query.is_empty() {
-            return Results::default();
-        }
-        let search = Search::new(self, query);
-        let batches = self.id.len().div_ceil(BATCH);
-        let found = (0..batches)
-            .into_par_iter()
-            .fold(Found::default, |mut found, batch| {
-                // The first entry is the drive itself
-                let first = (batch * BATCH).max(1);
-                let entries = first..self.id.len().min((batch + 1) * BATCH);
-                search.candidates(entries, |entry| {
-                    if let Some(rank) = search.rank(entry) {
-                        found.add(rank, limit);
-                    }
-                });
-                found
-            })
-            .reduce(Found::default, |a, b| a.join(b, limit));
-        let mut spelled = Found::default();
-        search.spelled_candidates(|entry| {
-            if let Some(rank) = search.rank(entry) {
-                spelled.add(rank, limit);
-            }
-        });
-        let found = found.join(spelled, limit);
-
+        let mut hits = search(&[self], query, || false).unwrap_or_default();
+        let rows = hits.rows(&[self], 0..limit).unwrap_or_default();
         Results {
-            total: found.total,
-            in_system_folders: found.in_system_folders,
-            rows: found
-                .best
-                .into_sorted_vec()
-                .iter()
-                .filter_map(|rank| self.row(*rank))
-                .collect(),
+            total: hits.total(),
+            in_system_folders: hits.in_system_folders(),
+            rows: rows.into_iter().flatten().collect(),
         }
-    }
-
-    fn row(&self, rank: Rank) -> Option<Row> {
-        let entry = rank.entry as usize;
-        Some(Row {
-            id: self.id[entry],
-            path: self.path(entry)?,
-            is_folder: self.is_folder(entry),
-            details: self.details_at(entry),
-            in_system_folder: rank.group >= SYSTEM,
-        })
     }
 }
 
@@ -140,6 +188,7 @@ type Answers = Vec<AtomicU8>;
 
 struct Search<'a> {
     index: &'a Index,
+    drive: u8,
     query: &'a Query,
     /// The longest text that every result has in its name, to skip nearly all names quickly.
     literal: Option<(Finder<'a>, &'a str)>,
@@ -147,10 +196,11 @@ struct Search<'a> {
     parts: Vec<(&'a Part, Answers)>,
     without: Vec<(&'a Part, Answers)>,
     inside: Vec<(&'a str, Answers)>,
+    hidden: Vec<(&'a str, Answers)>,
 }
 
 impl<'a> Search<'a> {
-    fn new(index: &'a Index, query: &'a Query) -> Self {
+    fn new(index: &'a Index, drive: u8, query: &'a Query) -> Self {
         let unknown = || {
             index
                 .id
@@ -168,6 +218,10 @@ impl<'a> Search<'a> {
             };
             parts.iter().map(|part| (part, answers(part))).collect()
         };
+        let folders = |folders: &'a [String]| -> Vec<(&'a str, Answers)> {
+            let folders = folders.iter();
+            folders.map(|folder| (&**folder, unknown())).collect()
+        };
         let names = query.parts.iter().filter(|part| !part.whole_path);
         let literal = names
             .map(Part::longest_literal)
@@ -175,15 +229,13 @@ impl<'a> Search<'a> {
         let literal = literal.filter(|literal| !literal.is_empty());
         Self {
             index,
+            drive,
             query,
             literal: literal.map(|literal| (Finder::new(literal), literal)),
             parts: with_answers(&query.parts),
             without: with_answers(&query.without),
-            inside: query
-                .inside
-                .iter()
-                .map(|folder| (&**folder, unknown()))
-                .collect(),
+            inside: folders(&query.inside),
+            hidden: folders(&query.hidden),
         }
     }
 
@@ -251,7 +303,12 @@ impl<'a> Search<'a> {
             || !self
                 .inside
                 .iter()
-                .all(|(folder, answers)| self.is_inside(folder, answers, entry))
+                .all(|(folder, answers)| self.is_inside(folder, folder.is_ascii(), answers, entry))
+            // Without the plain-letter spellings, or hiding "soren" would hide "søren" as well
+            || self
+                .hidden
+                .iter()
+                .any(|(folder, answers)| self.is_inside(folder, false, answers, entry))
         {
             return None;
         }
@@ -270,7 +327,8 @@ impl<'a> Search<'a> {
         };
         Some(Rank {
             group,
-            age: u32::MAX - index.modified[entry],
+            age: age(index, entry),
+            drive: self.drive,
             entry: entry as u32,
         })
     }
@@ -293,8 +351,9 @@ impl<'a> Search<'a> {
         fits.then_some(Fit::WordStart)
     }
 
-    /// `wanted` is a full path, or the last part of one.
-    fn is_inside(&self, wanted: &str, answers: &Answers, entry: usize) -> bool {
+    /// `wanted` is a full path, or the last part of one. When it is `plain`, a folder that has it in
+    /// a plain-letter spelling will do.
+    fn is_inside(&self, wanted: &str, plain: bool, answers: &Answers, entry: usize) -> bool {
         let index = self.index;
         let last = wanted.rsplit('\\').next().unwrap_or_default();
         let is_wanted = |path: &str| {
@@ -304,10 +363,10 @@ impl<'a> Search<'a> {
         let folder = index.entry(index.parent[entry]);
         let answer = folder.and_then(|folder| {
             index.inherited(answers, folder, |folder| {
-                any_form(index.folded(folder), wanted.is_ascii(), |name| name == last)
+                any_form(index.folded(folder), plain, |name| name == last)
                     && index
                         .folded_path(folder)
-                        .is_some_and(|path| any_form(&path, wanted.is_ascii(), is_wanted))
+                        .is_some_and(|path| any_form(&path, plain, is_wanted))
             })
         });
         answer == Some(true)
