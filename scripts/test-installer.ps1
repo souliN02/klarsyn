@@ -18,7 +18,8 @@ function Install { (Start-Process $installer -ArgumentList "/S" -Wait -PassThru)
 function Get-Search { Get-CimInstance Win32_Service -Filter "Name='KlarsynSearch'" }
 # The window's own code asks the service, with the check that it is the real one
 function Search-Files {
-  cargo test -q -p klarsyn -- --ignored --nocapture the_installed_service
+  # To the screen, or everything it prints would be part of the answer and always count as a yes
+  cargo test -q -p klarsyn -- --ignored --nocapture the_installed_service | Out-Host
   $LASTEXITCODE -eq 0
 }
 
@@ -58,3 +59,4 @@ for ($i = 0; $i -lt 60 -and (Test-Path $folder); $i++) { Start-Sleep -Millisecon
 Check "the program is gone" (-not (Test-Path $folder))
 Check "the service is gone" ($null -eq (Get-Search))
 Check "the saved index and the log are gone" (-not (Test-Path $data))
+exit 0 # and not the code of the installation that was refused on purpose
