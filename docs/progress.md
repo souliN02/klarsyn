@@ -1,12 +1,12 @@
 # Progress
 
-**Now:** phase 1 is done and waits in pull request #2. Phase 2 is next, in a new session, after the merge.
+**Now:** phase 2 is built and waits in pull request #3 for the hand tests on the laptop.
 
 | Phase | State |
 |---|---|
 | 0 Project and two risk checks | Done |
 | 1 A name index you can trust | Done |
-| 2 The search window | |
+| 2 The search window | Built, not tried by hand yet |
 | 3 Browsing | |
 | 4 Tabs and two panes | |
 | 5 File actions and right-click | |
@@ -18,9 +18,35 @@
 ## Good to know
 
 - **Vitest and `c:\`.** From a folder written with a small `c:`, Vitest says it "failed to find the current suite". It is an open bug in Vitest (#10692, #11872). Claude Code's shell can start there, so `cd` to the project with a capital `C:` before `npm run check`.
-- **`npm run release` doesn't work yet.** The `real-files` feature and `windows/hooks.nsh` come in phase 2, with the first installer.
 - **The trust test.** `npm run service:dev -- audit C:` compares the index with the drive. What the admin window prints is also in `target\service.log`.
+- **The installed service and `npm run service:dev`** use the same pipe, so only one of them can run. Stop the installed one first, in an admin terminal: `& "C:\Program Files\Klarsyn\klarsyn-service.exe" stop`.
+- **The window in development** talks to whichever of the two is running. Its status line shows how fast typing is. `npm run tauri dev -- --release` has the speed of a finished build.
+- **What needs the installed service** is tested by `scripts/test-installer.ps1`, only on GitHub's machine.
+- **GitHub didn't start any runs** after 01:50 on 28 December 2026, because of the account's billing. Until that is solved, the trust test and the installer test can't run, and everything else runs with `npm run check`.
 - **The virtual drive test** needs admin rights, so only CI runs it. It prints a seed. The environment variable `KLARSYN_SEED` makes the same random changes again.
+
+## Phase 2
+
+### Done when
+
+| Line | State |
+|---|---|
+| The typing target in section 14 is met | Yes, 95 of 100 key presses within 41 ms, see `docs/benchmarks.md`. That was with a copy of the names. To be repeated with the installed service |
+| Stopping the service gives the right message and the app keeps working | Yes. The window says it within a second, and shows results again by itself when the service is back |
+| The pipe tests in section 17 pass | Yes, `cargo test -p klarsyn-service`, as a normal user |
+| `npm run release` makes an installer, and after installing it search works without an admin terminal | Almost. The command makes the installer, on the laptop too. On GitHub's machine it installed, started again after a crash, updated and uninstalled on 28 December, but the check that a new file is found couldn't fail in that run. The fixed script hasn't run yet. Bekir's laptop has to show it |
+
+### What came out differently
+
+- **A program could have stopped the service** by never closing its side of the pipe. The test for eight connections found it.
+- **Opening files.** Windows' shell can't open everything it can list, see "Long and odd names" in section 11. The window says so when it happens.
+- **The new picture.** Bekir replaced `docs/look.png` during the phase. Red took the place of green, and section 13 has the new colours with their contrast.
+- **`Dokumenter`.** Windows runs in English here, but it still shows some folders under another name. `Public Documents` and `Start-up` are good for trying it.
+
+### For later phases
+
+- Results with rows stay as they were found until something is typed again. Phase 3 builds live updates for folders, and phase 4 makes the results an ordinary list. One of them should make results live too.
+- Phase 3 brings Windows' own icons, and the search in the current folder for when the service isn't running.
 
 ## Phase 1
 
@@ -49,7 +75,7 @@ Bekir tried the console on 28 December. A new file was there in the next search,
 
 The names that phase 0 couldn't explain are in folders that are closed to a normal user. With the right to make backups, the audit lists every one of them.
 
-### For phase 2
+### For phase 2 (all done, except one letter)
 
 - `Dokumenter` must find `Documents` (section 6). The app does that, so it isn't there yet.
 - The console follows only `C:`. The service must do it for every internal NTFS drive.
@@ -61,8 +87,6 @@ The names that phase 0 couldn't explain are in folders that are closed to a norm
 ### The laptop on 27 December 2026
 
 Intel i7-12700H, 16 GB memory, Windows 11 Home 26H2 (build 26300), one NTFS drive. Rust 1.101, Visual Studio Community 2026 with the C++ tools, Node 24.11.1, WebView2 148.
-
-`docs/look.png` is still missing.
 
 ### Done when
 
