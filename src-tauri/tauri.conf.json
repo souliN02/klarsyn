@@ -23,6 +23,7 @@
         "transparent": true,
         "noRedirectionBitmap": true,
         "dragDropEnabled": true,
+        "browserAcceleratorKeys": false,
         "windowEffects": { "effects": ["acrylic"] }
       }
     ],

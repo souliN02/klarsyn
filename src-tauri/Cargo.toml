@@ -7,11 +7,24 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# Only `npm run release` turns this on. Without it, file actions stay inside the sandbox
+real-files = ["klarsyn-winfs/real-files"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+klarsyn-core = { path = "../crates/core" }
+klarsyn-protocol = { path = "../crates/protocol" }
+klarsyn-winfs = { path = "../crates/winfs" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 tauri = { version = "2", features = [] }
+tokio = { version = "1.55", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+
+[dev-dependencies]
+ts-rs = "12"
 
 [lints]
 workspace = true
