@@ -1,13 +1,13 @@
 # Progress
 
-**Now:** phase 3 is under way on the branch `phase-3-browsing`. Bekir has approved the plan, see below.
+**Now:** phase 3 is done and waits in a pull request. Phase 4 is next, in a new session, after the merge.
 
 | Phase | State |
 |---|---|
 | 0 Project and two risk checks | Done |
 | 1 A name index you can trust | Done |
 | 2 The search window | Done |
-| 3 Browsing | Under way |
+| 3 Browsing | Done |
 | 4 Tabs and two panes | |
 | 5 File actions and right-click | |
 | 6 Search inside files | |
@@ -25,37 +25,37 @@
 - **GitHub runs the tests for free,** because the repo is public since 28 December 2026. When it was private, another project had used up the account's minutes.
 - **The virtual drive test** needs admin rights, so only CI runs it. It prints a seed. The environment variable `KLARSYN_SEED` makes the same random changes again.
 
-## Phase 3 (under way)
+## Phase 3
+
+### Done when
+
+| Line | State |
+|---|---|
+| The folder and scrolling targets are met | Yes, in the finished app. A folder with 100,000 files is complete after 138 ms, and no frame was late, see `docs/benchmarks.md` |
+| The order matches Explorer's in a test folder with numbers, æ, ø, å and mixed capitals | Yes. A test in `winfs` compares every pair of 41 names with Explorer's own comparison |
+| A file made in Explorer shows up within half a second without moving the list | Yes, after about 0.3 s, and the first row on the screen stayed on the same pixel. The file was made by a script and not by Explorer |
 
 ### What Bekir chose on 28 December 2026
 
 - Æ, Ø and Å go where Explorer puts them. His Windows region is English (Denmark), so `Århus` is under A.
 - The window opens with the last folder, and the cursor is in the search field.
 - Every folder remembers how it is sorted.
-- A button in the pane header pins the open folder. Desktop, Documents and Downloads are pinned from the start.
-- The search examples move behind a small "?" in the search field.
-- Hidden files follow Explorer's setting at first, without the ones that Windows protects. The status line says how many are left out.
-- Searches are steps in the history too. There is no Up button, only Alt+Up and the path in the header.
-- Not in this phase: live search results and selecting several of them (phase 4), and Win+Shift+E (phase 8).
+- A button in the pane header pins the open folder.
+- The search examples are behind a small "?" in the search field.
 
-### Still to be changed in INSTRUCTIONS.md
+### What came out differently
 
-- **No `notify`.** While a folder is watched, nobody can rename the one above it. Tested here, and an Explorer window has the same problem. Klarsyn asks for the date of the open folder four times a second instead, and reads the folder again when it is another one. Saving a file doesn't change that date, so the folder is also read every two seconds.
-- **Ctrl+A** takes only the files that were there when it was pressed. "Everything except these ids" would also take files that come later.
-- **The first 200 rows** are only shown early when a folder takes more than 0.1 s. All of a folder with 100,000 files took about 0.1 s.
-- **Section 11** says that Æ, Ø and Å come after Z, which is only true with a Danish region. The table of commands has other names now, see `src-tauri/src/lists.rs`.
+- **No `notify`.** While a folder is watched, nobody can rename the one above it. Explorer has that problem too. Klarsyn looks at the date of the folder instead.
+- **Ctrl+A** takes only the files that were there when it was pressed.
+- **See-through lists scroll slowly** in a browser, unless they are told not to. Only a measurement in the finished app showed it.
+- **Icons at the start.** Windows says that a file has no icon when several threads ask before the first one has its answer. A test with a new process shows it every time.
 - **Development builds** keep their settings in the sandbox, so they don't change those of the installed app.
 
-### Written so far
+### For later phases
 
-- `crates/winfs`: `folder.rs`, `drives.rs`, `icons.rs`, and shortcuts to folders in `shell.rs`
-- `src-tauri`: `list.rs` (rows, order, ids), `lists.rs` (open folders and changes from outside), `places.rs` (address, sidebar), `icons.rs`, and the new settings
-
-### Next
-
-1. Search in this folder: put `in:"the real path"` in front of the query. When nothing is found, ask if the service knows the drive at all. Without the service, or when the query gets longer than 512 characters, walk through the folder.
-2. The window: sidebar, pane header, folder list, history, selection, keys, "This folder" in the search field, and texts in both languages. `src/lib/api.ts` still calls `show_in_folder`, which is gone from Rust.
-3. Measure the folder and scrolling targets, update the documents, and open the pull request.
+- Live search results, and selecting several of them, come in phase 4, when results become an ordinary list. Win+Shift+E waits for phase 8.
+- Selecting with a frame drawn by the mouse isn't there, and Enter opens only the file with the cursor.
+- The app takes 42 MB without WebView2 while a folder with 100,000 files is open.
 
 ## Phase 2
 

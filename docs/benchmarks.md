@@ -53,3 +53,33 @@ Before, the whole search was done again, up to three times, when the date of a f
 | 60 ms between two keys | 16 ms | 34 ms | 43 ms for `*.` and `windows\s` |
 
 The first installed version needed 75 ms for 95 of 100. A test the night before had said 41 ms, with a copy of the names in an ordinary program. Only the installed service shows the real speed.
+
+29 December 2026, after phase 3, the same fourteen searches in the finished app, 88 key presses. The clock now stops one frame later than before, so these numbers are a little higher.
+
+| Where | Middle | 95 of 100 within |
+|---|---|---|
+| Everywhere | 21 ms | 40 ms |
+| Only in one folder | 21 ms | 48 ms |
+
+## Opening a folder with 100,000 files
+
+29 December 2026, the finished app, from the key press until the rows are painted. The files are empty, on the internal drive, and Windows had them in memory. For Explorer it is the time until its status bar says "100,000 items", as another program sees it.
+
+| | First time | Middle of the next five | Target |
+|---|---|---|---|
+| Klarsyn, first rows and all of it | 142 ms | 138 ms | 300 ms, and 1 second for all of it |
+| Explorer | 986 ms | 524 ms | |
+
+A new file in this folder was on the screen after 142 to 315 ms. In a folder with 300 files it took 254 ms. The target is half a second.
+
+## Scrolling
+
+29 December 2026, the finished app, the same 100,000 files, a screen with 60 pictures per second. A frame is late when more than 25 ms pass between two of them.
+
+| Scrolling | Frames | Late at first | Late now |
+|---|---|---|---|
+| 1,500 pixels per second | 228 | 1 | 0 |
+| 8,000 pixels per second | 229 | 1 | 0 |
+| With a mouse wheel, 60 steps | 182 | 48 of 134 | 0 |
+
+The list is see-through, and the browser scrolls such a box on the same thread that draws the page. `will-change: scroll-position` moves it to the graphics card. No row was ever empty, and a jump to the middle of the list took 9 ms.

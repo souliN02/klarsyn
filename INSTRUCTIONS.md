@@ -84,11 +84,11 @@ Why it is split like this:
 | Fast text matching, threads | `memchr` 2.8, `rayon` 1.12, `unicode-normalization` 0.1 |
 | Pipe | `tokio` 1.55 named pipes, `serde_json` |
 | Text search | `rusqlite` 0.44 with `bundled`, `zstd` 0.14, `pdf-extract` 0.12, `zip` 9, `quick-xml` 0.43, `calamine` 0.41, `encoding_rs` 0.8 |
-| Watching folders | `notify` 9 |
+| Watching the folders of the text search (phase 6) | `notify` 9 |
 | Errors and logs | `thiserror` 2, `tracing` 0.1 with `tracing-appender` 0.2 and `tracing-subscriber` 0.3 |
 | Dragging files out of the window | `tauri-plugin-drag` 2.2 (npm: `@crabnebula/tauri-plugin-drag`) |
 | Rust types to TypeScript | `ts-rs` 12 |
-| Window | React 19, TypeScript, Vite 8, Tailwind 4, Zustand 5, `@tanstack/react-virtual` 3 |
+| Window | React 19, TypeScript, Vite 8, Tailwind 4, `@tanstack/react-virtual` 3. What must outlive a component is in a small `Store` of our own (`src/lib/store.ts`) |
 | Icons and font | `@phosphor-icons/react` 2, `@fontsource-variable/inter` 6 |
 | Tests and lint | `proptest`, `tempfile`, Vitest, Biome, clippy, rustfmt |
 
@@ -104,7 +104,7 @@ klarsyn/
   crates/
     core/             matching, ranking, query parsing, selection, undo list. No Windows calls, no Tauri
     protocol/         the messages between app and service
-    winfs/            everything that calls Windows: folder lists, file actions, drives, shell
+    winfs/            everything that calls Windows: folder lists, file actions, drives, icons, shell
     service/          klarsyn-service.exe
   src-tauri/          the app: commands, windows, pipe client, text index, text worker
     tauri.conf.json, tauri.release.conf.json
@@ -442,7 +442,9 @@ Every question gets one answer, in the same order. The app and the service send 
 
 ### When the service isn't running
 
-The window says so, and a button starts the service (Windows asks for admin). It connects again by itself. From phase 3 on, when there is a current folder, search walks that folder and its subfolders instead.
+The window says so, and a button starts the service (Windows asks for admin). It connects again by itself. Meanwhile search goes through the open folder and everything under it, with the same matching code (`src-tauri/src/walk.rs`). The window says how many names it has seen, and how many folders Windows didn't open. After 60 seconds a new search goes through the folder again. All of `C:` took 27 seconds.
+
+**Search in this folder** (Ctrl+Shift+F) puts `in:"C:\the folder"` in front of the query, with the real path when the folder is behind a link. When nothing is found, the app asks if the service knows that drive at all. If it doesn't, as with a USB stick, or if the query gets longer than 512 characters, it goes through the folder itself.
 
 ---
 
@@ -582,20 +584,26 @@ React only ever gets the rows on screen. As JSON, 100,000 rows are 10 MB and 60 
 
 | Command | Gives back |
 |---|---|
-| `open_folder(path)` | list id, number of items so far, first rows |
-| `rows(list, start, count)` | the rows for that part of the list |
-| `sort(list, key, direction)` | nothing, then a `list-changed` event |
+| `open_folder(folder, arrangement, name)` | list id, how many rows there are, and the row of `name` |
+| `list_rows(list, start, count)` | the rows for that part of the list |
+| `check_list(list, ids)` | nothing, or what is different since the last time and where these ids are now |
+| `arrange_list(list, arrangement, ids)` | the same, after sorting or after hidden files were shown or hidden |
 | `ids_between(list, from, to)` | ids for a Shift+click |
+| `row_starting_with(list, letters, start)` | the next row whose name starts with these letters |
 | `close_list(list)` | nothing |
 
-- Read folders on a worker thread. Show the first 200 rows as soon as they are there, and sort when the folder is complete.
+- A list only changes while the window asks for it, so there are no events that can come at the wrong time.
+- Read folders on a worker thread. The window waits at most 0.1 seconds for all of it. In a folder that takes longer, it shows the first 200 rows until the rest is there. Nearly every folder is complete before that, so the rows don't jump.
 - On Windows, `DirEntry::metadata()` already has size and dates from the listing. Never ask for each file again.
-- **Order.** Make one sort key per name with `LCMapStringEx` (`LCMAP_SORTKEY | NORM_IGNORECASE | SORT_DIGITSASNUMBERS`, the user's language) and compare the bytes. `Uge 2` comes before `Uge 10`, and Æ, Ø, Å come after Z. Folders first, with a setting to turn that off.
-- **Selection** is kept in React as "these ids" or "everything except these ids". Ids don't change when the list is sorted. Rust turns them into paths when an action starts.
-- **Changes from outside** arrive through `notify` and are put into the list without moving the scroll position or the selection. If the watcher reports lost events, read the folder again.
+- **Order.** Make one sort key per name with `LCMapStringEx` (`LCMAP_SORTKEY | NORM_IGNORECASE | SORT_DIGITSASNUMBERS`, the user's language) and compare the bytes. This is exactly the order that Explorer has, so `Uge 2` comes before `Uge 10`. Where Æ, Ø and Å go depends on the region in Windows: after Z with a Danish one, and beside A and O with English (Denmark), which is what Bekir's laptop has. Folders first, with a setting to turn that off. Every folder remembers how it is sorted.
+- **Selection** is kept in React as "these ids" or, after Ctrl+A, "everything up to this id except these". Ids go up and don't change when the list is sorted, so a file that comes later is never selected without anybody seeing it. A file that was hidden gets a new id when it is shown. Rust turns ids into paths when an action starts.
+- **Changes from outside.** Never keep a folder open to watch it, because then nobody can rename the folder above it. Explorer has that problem itself. The window asks four times a second, and Rust looks at the date of the folder, which takes 0.02 ms. With another date the folder is read again. Saving a file doesn't change that date, so the folder is also read every 2 seconds, or less often when reading it takes long. The rows on the screen stay where they are, except at the very top, where a new file should be seen.
+- **Hidden files.** At first this is as in Explorer. Files that Windows protects, such as `desktop.ini`, are never shown. The status line says how many are left out.
 - **Names.** Show Windows' display name for its own folders (`SHGFI_DISPLAYNAME`), so a Danish Windows says Dokumenter. The address and "Copy path" show the real path.
-- **Icons.** Our own folder icon, and Phosphor icons for common file types. Programs, shortcuts and unknown types use the Windows icon, loaded after scrolling stops, kept in memory, and served from `icon://`.
-- **Opening.** Files open with `ShellExecuteExW` on a worker thread. Places Klarsyn can't show, such as Control Panel, Network and the Recycle Bin, open in Explorer.
+- **Icons.** Our own folder icon, and Phosphor icons for common file types. Programs, shortcuts and unknown types use the Windows icon, loaded after scrolling stops, kept in memory, and served from `icon://` as BMP. One thread must ask Windows for a first icon before others do, or they are told that there is none.
+- **History.** A search is a step too, so going back leads to the results again. Every step remembers the cursor and how far the list was scrolled. There is no button for going up, because the path in the header does the same.
+- **Pinned folders.** The pin in the pane header adds the open folder to the sidebar or takes it out. Desktop, Documents and Downloads are there from the start.
+- **Opening.** Files open with `ShellExecuteExW` on a worker thread. A shortcut to a folder opens that folder in Klarsyn. Places Klarsyn can't show, such as Control Panel, Network and the Recycle Bin, open in Explorer.
 - **Long and odd names.** Paths over 260 characters and names such as `nul` or ones ending in a dot must be listed, renamed and deleted. `winfs` uses `\\?\` paths for this. Opening goes through Windows' shell, which can't do all of them: with a long path it depends on the program that opens the file, and nothing opens from a folder whose name ends in a dot. The window then says why.
 
 ### Tabs and panes
@@ -618,13 +626,13 @@ None of these use Ctrl+Alt, because that is AltGr on a Danish keyboard and Ctrl+
 | Ctrl+Tab, Ctrl+Shift+Tab | Next tab, previous tab |
 | Ctrl+1, Ctrl+2, F6 | One pane, two panes, switch pane |
 | F7, F8 | Copy or move the selection to the other pane |
-| Enter, Ctrl+Enter, Shift+Enter | Open, open in a new tab, open in the other pane. For a file in the search results Ctrl+Enter shows it in its folder, until phase 3 in Explorer |
-| Alt+Left or Backspace, Alt+Right, Alt+Up | Back, forward, up |
+| Enter, Ctrl+Enter, Shift+Enter | Open, open in a new tab, open in the other pane. For a file in the search results Ctrl+Enter shows it in its folder |
+| Alt+Left or Backspace, Alt+Right, Alt+Up | Back, forward, up. The side buttons of a mouse go back and forward too |
 | Ctrl+L | Type an address |
 | F2, Delete, Shift+Delete, Ctrl+Z | Rename, Recycle Bin, delete permanently, undo |
 | Ctrl+C, Ctrl+X, Ctrl+V, Ctrl+A | As everywhere else |
 | Ctrl+Shift+C, Ctrl+Shift+N, Alt+Enter | Copy path, new folder, properties |
-| Letters | Jump to the first name that starts with them |
+| Letters | Jump to the first name that starts with them. The same letter again goes on to the next one |
 
 ---
 
@@ -632,7 +640,7 @@ None of these use Ctrl+Alt, because that is AltGr on a Danish keyboard and Ctrl+
 
 ### Safety rules
 
-1. **Development builds can't touch real files.** Every file action first calls one check in `winfs`, which refuses anything outside `%TEMP%\klarsyn-sandbox`. The only build without that limit is the one from `npm run release`, which turns on the cargo feature `real-files`. Klarsyn's own settings and databases (section 15) are not file actions.
+1. **Development builds can't touch real files.** Every file action first calls one check in `winfs`, which refuses anything outside `%TEMP%\klarsyn-sandbox`. The only build without that limit is the one from `npm run release`, which turns on the cargo feature `real-files`. Klarsyn's own settings and databases (section 15) are not file actions, but development builds keep them in the sandbox too, so they don't change those of the installed app.
 2. Delete means the Recycle Bin. If Windows can't put the files there, because they are too big or on a USB stick, ask before going on (`FOFX_RECYCLEONDELETE`, `FOF_WANTNUKEWARNING`).
 3. Shift+Delete asks first, with the number of files, their size and the first names. Cancel is the default button.
 4. Never overwrite without asking. Offer Replace, Keep both and Skip, show size and date of both files, and offer the same answer for the rest.
@@ -783,6 +791,7 @@ Rows slide under the pane header, so the header and the menus need a real blur. 
 
 ### Rules that keep glass fast
 
+- A box that scrolls has `will-change: scroll-position`. The lists are see-through, and the browser scrolls such a box the slow way unless it is told. With a mouse wheel every third frame was late.
 - `backdrop-filter` only on pane headers, menus and dialogs, never on rows or anything repeated. The tabs, search field and sidebar don't need it, because the window is already blurred behind them.
 - No animation on list rows. Menus and dialogs may fade and move for up to 160 ms. Nothing moves with `prefers-reduced-motion`.
 - Windows may swap acrylic for a flat colour when the window isn't active or the battery is low. Check that the window looks right on top of a flat colour too.
@@ -844,12 +853,13 @@ All text lives in `locales/en.ts` and `locales/da.ts`. The Danish file has the t
 | Index ready | {n} names, up to date | {n} navne, opdateret |
 | First scan | Reading the drive, {p}% done. Some files may be missing from the results until then. | Læser drevet, {p} % færdig. Der kan mangle filer i resultaterne indtil da. |
 | Behind | Catching up on {n} changes | Mangler at indlæse {n} ændringer |
-| Service stopped, until phase 3 | The search service isn't running. | Søgetjenesten kører ikke. |
 | Service stopped | The search service isn't running, so only this folder is searched. | Søgetjenesten kører ikke, så der søges kun i denne mappe. |
 | Button | Start it (asks for admin) | Start den (kræver administrator) |
 | It didn't start | The search service couldn't be started. Installing Klarsyn again usually helps. | Søgetjenesten kunne ikke startes. Det hjælper som regel at installere Klarsyn igen. |
 | Another version | The search service is from another version of Klarsyn, so it must start again. | Søgetjenesten er fra en anden version af Klarsyn, så den skal startes igen. |
 | A drive can't be read | {drive} can't be read, so its files are missing from the results. | {drive} kan ikke læses, så filerne på drevet mangler i resultaterne. |
+| Going through a folder | Reading this folder, {n} names so far. Some files may still be missing from the results. | Læser mappen, {n} navne indtil nu. Der kan stadig mangle filer i resultaterne. |
+| Folders that can't be opened | {n} folders can't be opened, so their files are missing from the results. | {n} mapper kan ikke åbnes, så filerne i dem mangler i resultaterne. |
 | Headings | Names, System and app folders | Navne, System- og programmapper |
 | End of a long list | Only the first {n} are shown. Type more to find the rest. | Kun de første {n} vises. Skriv mere for at finde resten. |
 | A row that is gone | This file isn't there any more. | Filen findes ikke længere. |
@@ -858,7 +868,11 @@ All text lives in `locales/en.ts` and `locales/da.ts`. The Danish file has the t
 | Windows says no | Windows couldn't open "{name}": {reason} | Windows kunne ikke åbne "{name}": {reason} |
 | Broken settings | Your settings couldn't be read, so Klarsyn started with the standard ones. The old file is kept as settings.broken.json. | Dine indstillinger kunne ikke læses, så Klarsyn startede med standardindstillingerne. Den gamle fil er gemt som settings.broken.json. |
 | No results, only when the index is complete | No file or folder has "{q}" in its name. | Ingen filer eller mapper har "{q}" i navnet. |
+| No results in one folder | No file or folder in {folder} has "{q}" in its name. | Ingen filer eller mapper i {folder} har "{q}" i navnet. |
 | Empty folder | This folder is empty. | Mappen er tom. |
+| Only hidden files | There are only hidden files in this folder. | Der er kun skjulte filer i mappen. |
+| Folder that is gone | This folder isn't there any more. It was moved, renamed or deleted. | Mappen findes ikke længere. Den er flyttet, omdøbt eller slettet. |
+| Wrong address | There is no file or folder called "{typed}". | Der er ingen fil eller mappe, der hedder "{typed}". |
 | No access | Windows won't let you open this folder. | Du har ikke adgang til denne mappe. |
 | Drive pulled out | {name} was removed. | {name} er fjernet. |
 | Same name exists | "{name}" is already in this folder. | "{name}" findes allerede i mappen. |

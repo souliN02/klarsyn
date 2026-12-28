@@ -102,13 +102,16 @@
   backdrop-filter: url(#frost) saturate(1.6);
 }
 
-/* On the box that scrolls, so rows fade before they reach the gap above the header */
+/* On the box that scrolls, so rows fade before they reach the gap above the header. Without
+   `will-change` the wheel makes every third frame late, because the box is see-through */
 @utility pane-scroll {
+  will-change: scroll-position;
   mask-image: linear-gradient(to bottom, transparent 0 6px, rgb(0 0 0 / 0.7) 16px 44px, #000 54px);
 }
 
 /* The same above the names of the columns. Behind those there are no rows, so they can be read */
 @utility folder-scroll {
+  will-change: scroll-position;
   mask-image: linear-gradient(
     to bottom,
     transparent 0 6px,
