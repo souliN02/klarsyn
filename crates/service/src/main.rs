@@ -27,7 +27,11 @@ use klarsyn_core::Query;
 use klarsyn_protocol::{PIPE, State};
 use windows::Win32::System::{
     ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
-    Threading::GetCurrentProcess,
+    Threading::{
+        GetCurrentProcess, GetCurrentThread, SetThreadInformation,
+        THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        THREAD_POWER_THROTTLING_STATE, ThreadPowerThrottling,
+    },
 };
 
 use crate::{
@@ -88,9 +92,13 @@ fn serve(rights: &'static str, until: impl FnOnce(&[Drive])) -> Result<(), Error
         drives: drives.clone(),
         profiles: Box::new(people::profiles),
     });
+    // Only the threads that answer somebody. The rest follows the drives, which has time
+    let searches = rayon::ThreadPoolBuilder::new().start_handler(|_| hurry());
+    searches.build_global().map_err(io::Error::other)?;
     // Two threads are plenty for passing on messages. The searches have their own
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
+        .on_thread_start(hurry)
         .enable_all()
         .build()?;
     let pipe = runtime.block_on(async { server.open() });
@@ -226,6 +234,28 @@ fn measure(drives: &[Drive]) {
     println!("{} names on {names}", drives::status(drives).names);
 }
 
+/// Windows saves power on services, which makes every search one and a half times as slow. This tells
+/// it that somebody waits for this thread.
+fn hurry() {
+    let state = THREAD_POWER_THROTTLING_STATE {
+        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    // SAFETY: the size is that of `state`, and the handle of our own thread is always valid.
+    let told = unsafe {
+        SetThreadInformation(
+            GetCurrentThread(),
+            ThreadPowerThrottling,
+            (&raw const state).cast(),
+            size_of_val(&state) as u32,
+        )
+    };
+    if let Err(error) = told {
+        tracing::warn!("Searches are slower, because Windows refused: {error}");
+    }
+}
+
 /// How much memory this program uses now, and the most it has used since it started, in MB.
 fn memory() -> windows::core::Result<(usize, usize)> {
     let mut counters = PROCESS_MEMORY_COUNTERS::default();
@@ -237,4 +267,32 @@ fn memory() -> windows::core::Result<(usize, usize)> {
         counters.WorkingSetSize >> 20,
         counters.PeakWorkingSetSize >> 20,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::System::Threading::GetThreadInformation;
+
+    use super::*;
+
+    #[test]
+    fn windows_knows_that_somebody_waits_for_this_thread() {
+        let read = || {
+            let mut state = THREAD_POWER_THROTTLING_STATE {
+                Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+                ..Default::default()
+            };
+            let size = size_of_val(&state) as u32;
+            // SAFETY: the size is that of `state`, which is ours to fill in.
+            let read = unsafe {
+                let state = (&raw mut state).cast();
+                GetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, state, size)
+            };
+            read.unwrap();
+            (state.ControlMask, state.StateMask)
+        };
+        assert_eq!(read(), (0, 0), "Windows decides");
+        hurry();
+        assert_eq!(read(), (THREAD_POWER_THROTTLING_EXECUTION_SPEED, 0));
+    }
 }

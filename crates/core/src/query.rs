@@ -268,7 +268,15 @@ impl Part {
         let text = self.text.trim_end_matches('*');
         let text = text.strip_suffix('\\').unwrap_or(text);
         let end = text.rsplit(['\\', '*', '?']).next().unwrap_or_default();
-        any_form(folded, self.is_plain(), |form| form.contains(end))
+        // Right after a `\` only the start of a name will do, which leaves out nearly all of them
+        let starts = text[..text.len() - end.len()].ends_with('\\');
+        any_form(folded, self.is_plain(), |form| {
+            if starts {
+                form.starts_with(end)
+            } else {
+                form.contains(end)
+            }
+        })
     }
 }
 
