@@ -44,6 +44,10 @@
 | Memory of the installed service | 215 MB for 2.2 million names, which is 97 MB for a million. Section 14 allows 100. At most 282 MB since it started |
 | The installer | 2.2 MB |
 
+Bekir tried the installed app on 28 December. A new file on the desktop was there at once, Danish came without starting the window again, and the look fits the picture. He stopped the service in an admin terminal, and the button in the window started it again.
+
+**Still to see:** search after a restart of the laptop. The service is set to start with Windows, but nobody has restarted since it was installed. The first session after a restart can check it without admin rights: `Get-Service KlarsynSearch`.
+
 ### What came out differently
 
 - **Windows slows services down** to save power, so every search in the installed service took one and a half times as long. Measure speed with the installed service, and not with a program that does the same.
