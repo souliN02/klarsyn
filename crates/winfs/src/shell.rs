@@ -369,7 +369,12 @@ mod tests {
             path
         };
         let to_folder = shortcut("folder.lnk", &target);
-        assert_eq!(open(&to_folder).unwrap(), Some(target.clone()));
+        // Windows gives back the full path, also when the way to the sandbox has a short name in it
+        let behind = open(&to_folder).unwrap().unwrap();
+        assert_eq!(
+            behind.canonicalize().unwrap(),
+            target.canonicalize().unwrap()
+        );
         let to_program = shortcut("program.LNK", &folder.join("program.exe"));
         assert_eq!(open(&to_program).unwrap(), None);
         // Not a shortcut, whatever it is called
