@@ -41,8 +41,10 @@ Check "it can be started" ((Get-Search).State -eq "Running")
 
 $before = (Get-Search).ProcessId
 Stop-Process -Id $before -Force
-for ($i = 0; $i -lt 60 -and (Get-Search).State -ne "Running"; $i++) { Start-Sleep -Milliseconds 500 }
-Check "Windows starts it again after a crash" ((Get-Search).State -eq "Running" -and (Get-Search).ProcessId -ne $before)
+# Windows calls the dead one "running" for a moment, so this waits for another process
+function Test-Restarted { $now = Get-Search; $now.State -eq "Running" -and $now.ProcessId -notin 0, $before }
+for ($i = 0; $i -lt 60 -and -not (Test-Restarted); $i++) { Start-Sleep -Milliseconds 500 }
+Check "Windows starts it again after a crash" (Test-Restarted)
 
 Check "installing over it works" ((Install) -eq 0)
 Check "it runs after that, and finds files" ((Get-Search).State -eq "Running" -and (Search-Files))
