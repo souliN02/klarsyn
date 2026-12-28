@@ -4,7 +4,7 @@ Measured on Bekir's laptop: Intel i7-12700H, 16 GB memory, Windows 11 Home 26H2,
 
 ## Searching names
 
-27 December 2026, 2.2 million names. This is the time inside the search service. The time until the rows are on the screen comes in phase 2.
+27 December 2026, 2.2 million names. This is the time inside the search service.
 
 | Typed | Time | Found | Target |
 |---|---|---|---|
@@ -17,3 +17,39 @@ Measured on Bekir's laptop: Intel i7-12700H, 16 GB memory, Windows 11 Home 26H2,
 | `ext:docx` | 3.0 ms | 728 | 30 ms |
 | `windows\sys` | 16.9 ms | 67,848 | 30 ms |
 | `e` | 82.9 ms | 1,630,085 | None for one letter |
+
+Since 28 December the service keeps everything it found, so a list stays the same while somebody scrolls. That costs 2 to 4 ms for two letters. This is the old and the new search on the same copy of 2.1 million names:
+
+| Typed | Found | Before | Now | Now, and then to the last page |
+|---|---|---|---|---|
+| `er` | 323,491 | 6.7 ms | 10.0 ms | 12.2 ms |
+| `in` | 432,511 | 8.2 ms | 11.6 ms | 14.4 ms |
+| `budget` | 134 | 1.9 ms | 1.9 ms | 2.0 ms |
+| `windows\sys` | 44,907 | 16.3 ms | 17.1 ms | 17.2 ms |
+| `e` | 1,541,464 | 28.3 ms | 48.5 ms | 60.4 ms |
+
+Before, the whole search was done again, up to three times, when the date of a found file had changed. Now only the list is sorted again.
+
+### Asked through the pipe
+
+28 December 2026, 2.2 million names, the installed service. This is the time from the question until the first 200 rows are there. The first version was slower than on the copy above, because Windows saves power on services. Since then the threads that search tell Windows that somebody is waiting, and after a backslash only names that start with the rest are looked at more closely.
+
+| Typed | Found | First version | Now |
+|---|---|---|---|
+| `er` | 341,565 | 15.8 ms | 11.5 ms |
+| `in` | 456,771 | 20.2 ms | 12.6 ms |
+| `*.pdf` | 546 | 3.5 ms | 3.0 ms |
+| `windows\s` | 83,888 | 131.8 ms | 21.2 ms |
+| `*.` | 1,572,740 | 61.7 ms | 37.0 ms |
+| `e` | 1,641,057 | 70.2 ms | 60.9 ms |
+
+## From a key press to the rows on the screen
+
+28 December 2026, the installed app and the installed service. Fourteen searches typed letter by letter, 91 key presses that gave a search of two letters or more. The target is 50 ms for 95 of 100 key presses.
+
+| Typing | Middle | 95 of 100 within | Slowest |
+|---|---|---|---|
+| 110 ms between two keys | 16 ms | 37 ms | 45 ms for `*.` |
+| 60 ms between two keys | 16 ms | 34 ms | 43 ms for `*.` and `windows\s` |
+
+The first installed version needed 75 ms for 95 of 100. A test the night before had said 41 ms, with a copy of the names in an ordinary program. Only the installed service shows the real speed.

@@ -12,4 +12,4 @@ pub use fold::{ascii_spellings, fold_name};
 pub use index::{Details, Full, Index, Name, Position, ROOT, record_number};
 pub use query::Query;
 pub use save::LoadError;
-pub use search::{Results, Row};
+pub use search::{Hits, Results, Row, search};

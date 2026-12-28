@@ -85,7 +85,7 @@ Why it is split like this:
 | Pipe | `tokio` 1.55 named pipes, `serde_json` |
 | Text search | `rusqlite` 0.44 with `bundled`, `zstd` 0.14, `pdf-extract` 0.12, `zip` 9, `quick-xml` 0.43, `calamine` 0.41, `encoding_rs` 0.8 |
 | Watching folders | `notify` 9 |
-| Errors and logs | `thiserror` 2, `tracing` 0.1 with `tracing-appender` 0.2 |
+| Errors and logs | `thiserror` 2, `tracing` 0.1 with `tracing-appender` 0.2 and `tracing-subscriber` 0.3 |
 | Dragging files out of the window | `tauri-plugin-drag` 2.2 (npm: `@crabnebula/tauri-plugin-drag`) |
 | Rust types to TypeScript | `ts-rs` 12 |
 | Window | React 19, TypeScript, Vite 8, Tailwind 4, Zustand 5, `@tanstack/react-virtual` 3 |
@@ -116,7 +116,7 @@ klarsyn/
 
 - The packages are called `klarsyn-core`, `klarsyn-protocol`, `klarsyn-winfs` and `klarsyn-service`. The app itself is `klarsyn`.
 - `core` starts with `#![forbid(unsafe_code)]`. Unsafe code lives only in `winfs` and `service`, and every block has a `// SAFETY:` line saying why it is fine.
-- React calls Rust only through `src/lib/api.ts`, one function per command, with types made by `ts-rs`.
+- React calls Rust only through `src/lib/api.ts`, one function per command. `cargo test` writes the types for it to `src/lib/rust/` with `ts-rs`.
 
 ---
 
@@ -139,7 +139,6 @@ Rust was not installed on Bekir's laptop when this was written, so start here.
    npm run tauri dev
    ```
    Never run `create-tauri-app` in this folder. It deletes everything in the folder it is given, apart from `.git`.
-5. Save `klarsyn-look.png` as `docs/look.png`.
 
 VS Code and Claude Code always run as a normal user, never as administrator.
 
@@ -201,6 +200,7 @@ Both files are checked against Tauri's own schema. Three settings are easy to ge
         "transparent": true,
         "noRedirectionBitmap": true,
         "dragDropEnabled": true,
+        "browserAcceleratorKeys": false,
         "windowEffects": { "effects": ["acrylic"] }
       }
     ],
@@ -333,7 +333,12 @@ Newest first within each step. Group 3 gets its own heading with the number of f
 
 ### While typing
 
-Search on every key press, with no built-in delay. Each query has a rising number. The service drops older queries, and the window ignores answers to them. The answer holds the total and the first 200 rows. More rows are fetched while scrolling.
+Search on every key press, with no built-in delay. Each query has a rising number. The service drops older queries, also halfway, and the window ignores answers to them. The answer holds the total and the first 200 rows. More rows are fetched while scrolling.
+
+- **A list with rows stays as it was found.** The service keeps the order of everything it found, so nobody who scrolls misses a file or sees one twice while files change. A file that is gone by then leaves an empty row that says so.
+- **What isn't final is searched again every second:** an empty result, and everything that was found while the index wasn't complete.
+- **The typed part of a name is marked,** by the same rules as the search, so `kokken` marks `Køkken`. Only the first place of each part.
+- **A list shows at most 300,000 rows** and says so at the end. The count is always the real one. In a taller list than 16.7 million pixels, browsers no longer place things exactly.
 
 ---
 
@@ -383,12 +388,12 @@ Run it at the end of phase 1, after a restart, and before every release. CI runs
 
 ### Security rules
 
-1. **It is installed in Program Files.** A system service in a folder that normal programs can write to would let any program take over the PC. Tauri's default install mode puts the app in such a folder, so `perMachine` is required.
-2. **It only reads.** The messages are hello, status, search, more rows, and refresh (section 10). No message writes, deletes, opens or starts anything.
-3. **The pipe is closed to others.** `\\.\pipe\klarsyn-v1`, made with `first_pipe_instance(true)`, no remote clients, and the security descriptor `D:P(A;;FA;;;SY)(A;;0x12019b;;;IU)`. Signed-in users can talk to it but can't create a fake copy of it.
-4. **The app checks who it is talking to.** The process id from `GetNamedPipeServerProcessId` must be the one `QueryServiceStatusEx` reports for the service.
-5. **File names are private too.** Names inside another person's profile folder are never returned. Find out who is asking from the pipe itself (impersonate, read the user's SID, revert) and look up the profile folder by SID. Never trust a user name in a message.
-6. **Limits.** 64 KB per message, 512 characters per query, 8 connections, 5 seconds per message.
+1. **It is installed in Program Files.** A system service in a folder that normal programs can write to would let any program take over the PC. Tauri's default install mode puts the app in such a folder, so `perMachine` is required. The installer lets people choose another folder, so `install` refuses to run anywhere else.
+2. **It only reads.** The messages are status, search, more rows, and refresh (section 10). No message writes, deletes, opens or starts anything.
+3. **The pipe is closed to others.** `\\.\pipe\klarsyn-v1`, made with `first_pipe_instance(true)`, no remote clients, and the security descriptor `D:P(A;;FA;;;SY)(A;;0x12019b;;;IU)`. Signed-in users can talk to it but can't create a fake copy of it. Only the installed service can make more than one pipe with that descriptor, so `console` adds `(A;;FA;;;OW)` for whoever started it.
+4. **The app checks who it is talking to.** The process id from `GetNamedPipeServerProcessId` must be the one `QueryServiceStatusEx` reports for the service. Only a build that loads its page from the development server (`cfg(dev)`) skips this, because `console` isn't known to Windows.
+5. **File names are private too.** Names inside another person's profile folder, or their part of the Recycle Bin, are never returned or counted. Files in a deleted folder keep their names there. Find out who is asking from the pipe itself (impersonate, read the user's SID, revert) and look up the profile folders by SID. Never trust a user name in a message.
+6. **Limits.** 64 KB per message to the service, 512 characters per query, 500 rows per answer and 8 connections. A new connection must ask something within 5 seconds, and a message that has begun must be whole within 5 seconds. After that a connection may be quiet, because a window is quiet most of the time.
 7. **The saved index is locked.** `C:\ProgramData\Klarsyn` gets `D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`, so only the system and administrators can read it.
 8. No network code in this crate.
 
@@ -397,35 +402,47 @@ Run it at the end of phase 1, after a restart, and before every release. CI runs
 A 4-byte length (little endian), then JSON. Easy to read while debugging, and fast enough because an answer never holds more than 500 rows.
 
 ```
-app      {"v":1,"id":7,"type":"search","query":"budget","scope":"everywhere","sort":"best","limit":200}
+app      {"v":1,"id":7,"type":"search","query":"budget","limit":200}
 service  {"v":1,"id":7,"type":"results","total":1512,"in_system_folders":1474,"state":"up_to_date","rows":[...]}
 ```
 
-The app and the service send `v` in every message. If the versions differ, the app asks the user to restart the service and says why.
+Every question gets one answer, in the same order. The app and the service send `v` in every message. If the versions differ, the app asks the user to restart the service and says why. `start` also restarts a service that is running.
 
 ### Installer steps (`src-tauri/windows/hooks.nsh`)
 
 ```nsh
+; What the installer does for the search service. Tauri's own script calls these, as administrator.
+; nsExec runs a program without showing a console window.
+
 !macro NSIS_HOOK_PREINSTALL
-  ; an update can't replace the service while it is running
-  IfFileExists "$INSTDIR\klarsyn-service.exe" 0 +2
-    ExecWait '"$INSTDIR\klarsyn-service.exe" stop'
+  ; An update can't replace the service while it is running. It is stopped by its name, because a
+  ; program that is already in the chosen folder could be anybody's
+  nsExec::Exec '"$SYSDIR\net.exe" stop KlarsynSearch'
+  Pop $0
+  Sleep 1000 ; the program itself ends a moment later, and until then it can't be replaced
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
-  ExecWait '"$INSTDIR\klarsyn-service.exe" install'
+  nsExec::Exec '"$INSTDIR\klarsyn-service.exe" install'
+  Pop $0
+  ${If} $0 != 0
+    MessageBox MB_OK|MB_ICONEXCLAMATION "The search service couldn't be installed, so Klarsyn can't search yet.$\n$\nIt only works in $PROGRAMFILES64, where other programs can't change it. Install Klarsyn again and keep the folder that is suggested." /SD IDOK
+    SetErrorLevel 1
+  ${EndIf}
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
-  ExecWait '"$INSTDIR\klarsyn-service.exe" uninstall'
+  nsExec::Exec '"$INSTDIR\klarsyn-service.exe" uninstall'
+  Pop $0
+  Sleep 1000
 !macroend
 ```
 
-`install` registers the service (automatic start, restart on failure) and starts it. `uninstall` stops it, removes it and deletes `C:\ProgramData\Klarsyn`.
+`install` registers the service (automatic start, restart on failure) and starts it. `uninstall` stops it, removes it and deletes `C:\ProgramData\Klarsyn`. `scripts/test-installer.ps1` tries all of this on GitHub's machine, because it needs admin rights.
 
 ### When the service isn't running
 
-Klarsyn still works as an explorer. Search walks the current folder and its subfolders instead, the window says so, and a button starts the service (Windows asks for admin).
+The window says so, and a button starts the service (Windows asks for admin). It connects again by itself. From phase 3 on, when there is a current folder, search walks that folder and its subfolders instead.
 
 ---
 
@@ -579,7 +596,7 @@ React only ever gets the rows on screen. As JSON, 100,000 rows are 10 MB and 60 
 - **Names.** Show Windows' display name for its own folders (`SHGFI_DISPLAYNAME`), so a Danish Windows says Dokumenter. The address and "Copy path" show the real path.
 - **Icons.** Our own folder icon, and Phosphor icons for common file types. Programs, shortcuts and unknown types use the Windows icon, loaded after scrolling stops, kept in memory, and served from `icon://`.
 - **Opening.** Files open with `ShellExecuteExW` on a worker thread. Places Klarsyn can't show, such as Control Panel, Network and the Recycle Bin, open in Explorer.
-- **Long and odd names.** Paths over 260 characters and names such as `nul` or ones ending in a dot must open, rename and delete. `winfs` uses `\\?\` paths for this.
+- **Long and odd names.** Paths over 260 characters and names such as `nul` or ones ending in a dot must be listed, renamed and deleted. `winfs` uses `\\?\` paths for this. Opening goes through Windows' shell, which can't do all of them: with a long path it depends on the program that opens the file, and nothing opens from a folder whose name ends in a dot. The window then says why.
 
 ### Tabs and panes
 
@@ -601,7 +618,7 @@ None of these use Ctrl+Alt, because that is AltGr on a Danish keyboard and Ctrl+
 | Ctrl+Tab, Ctrl+Shift+Tab | Next tab, previous tab |
 | Ctrl+1, Ctrl+2, F6 | One pane, two panes, switch pane |
 | F7, F8 | Copy or move the selection to the other pane |
-| Enter, Ctrl+Enter, Shift+Enter | Open, open in a new tab, open in the other pane |
+| Enter, Ctrl+Enter, Shift+Enter | Open, open in a new tab, open in the other pane. For a file in the search results Ctrl+Enter shows it in its folder, until phase 3 in Explorer |
 | Alt+Left or Backspace, Alt+Right, Alt+Up | Back, forward, up |
 | Ctrl+L | Type an address |
 | F2, Delete, Shift+Delete, Ctrl+Z | Rename, Recycle Bin, delete permanently, undo |
@@ -655,7 +672,7 @@ It is drawn by React from what is already in memory, and no code from other prog
 
 ## 13. The look
 
-Glass like on an iPhone: rounded, floating controls you can see the wallpaper through, and calm, readable lists underneath. The accent is the green you see at the edge of a thick pane of glass. `docs/look.png` shows both modes and is the reference for spacing and proportions.
+Glass like on an iPhone: rounded, floating controls you can see the wallpaper through, and calm, readable lists underneath. Everything is black, white and grey, with red for folders, for what is selected and for the edge of the active pane. `docs/look.png` shows both modes and is the reference for colours, spacing and proportions.
 
 ### Three layers
 
@@ -670,61 +687,74 @@ Glass like on an iPhone: rounded, floating controls you can see the wallpaper th
 ```css
 :root {
   color-scheme: light;
-  --ink: #0f1f1b;
-  --ink-2: #40524d;
-  --accent: #07604c;
+  --ink: #1a1517;
+  --ink-2: #54494c;
+  --accent: #b3141c;
   --on-accent: #ffffff;
   --danger: #a11e17;
-  --folder: #1f8f74;
-  --body-tint: rgb(214 230 225 / 0.35);
+  --folder: #c8232b;
+  --body-tint: rgb(255 255 255 / 0.32);
   --sheet: rgb(255 255 255 / 0.84);
-  --glass: rgb(255 255 255 / 0.6);
-  --edge: rgb(8 88 70 / 0.2);
+  --glass: rgb(255 255 255 / 0.64);
+  --edge: rgb(80 20 28 / 0.16);
   --shine: rgb(255 255 255 / 0.85);
-  --row-hover: rgb(8 88 70 / 0.06);
-  --row-on: rgb(7 96 76 / 0.14);
+  --row-hover: rgb(60 30 34 / 0.06);
+  --row-on: rgb(179 20 28 / 0.11);
   --mark: #ffe27a;
   --mark-ink: #2b2200;
 }
 
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --ink: #edf6f3;
-  --ink-2: #afc1bc;
-  --accent: #6fe3c4;
-  --on-accent: #06251d;
+  --ink: #f6f3f4;
+  --ink-2: #b8b0b2;
+  --accent: #f63c41;
+  --on-accent: #1d0405;
   --danger: #ffa094;
-  --folder: #4cc7a6;
-  --body-tint: rgb(8 18 16 / 0.45);
-  --sheet: rgb(14 22 20 / 0.82);
-  --glass: rgb(28 40 38 / 0.68);
-  --edge: rgb(150 240 214 / 0.22);
-  --shine: rgb(255 255 255 / 0.16);
-  --row-hover: rgb(150 240 214 / 0.07);
-  --row-on: rgb(111 227 196 / 0.18);
+  --folder: #e8343a;
+  --body-tint: rgb(0 0 0 / 0.76);
+  --sheet: rgb(3 3 4 / 0.87);
+  --glass: rgb(17 17 20 / 0.8);
+  --edge: rgb(255 180 190 / 0.18);
+  --shine: rgb(255 255 255 / 0.12);
+  --row-hover: rgb(255 255 255 / 0.07);
+  --row-on: rgb(246 60 65 / 0.25);
   --mark: #f2c94c;
   --mark-ink: #2b2200;
 }
 
 /* Windows' "Transparency effects" is off. Use the same values when our own glass setting is off */
 @media (prefers-reduced-transparency: reduce) {
-  :root { --body-tint: #eef3f1; --sheet: #ffffff; --glass: #ffffff; }
-  :root[data-theme="dark"] { --body-tint: #121b19; --sheet: #0e1614; --glass: #1c2826; }
+  :root {
+    --body-tint: #f0ecec;
+    --sheet: #ffffff;
+    --glass: #ffffff;
+  }
+  :root[data-theme="dark"] {
+    --body-tint: #171516;
+    --sheet: #060506;
+    --glass: #1b191b;
+  }
 }
 ```
 
-The see-through values were worked out for the worst wallpaper: pure black in light mode, pure white in dark mode. Text needs 4.5 to 1.
+The see-through values were worked out for the worst wallpaper: pure black in light mode, pure white in dark mode, without the window's own tint. Text needs 4.5 to 1, icons and edges 3 to 1.
 
-| Text | Light | Dark |
+| What | Light | Dark |
 |---|---|---|
-| `--ink` on a pane | 11.7 | 9.6 |
-| `--ink-2` on a pane | 5.7 | 5.6 |
-| `--accent` on a pane | 5.2 | 6.8 |
-| `--danger` on a pane | 5.3 | 5.4 |
-| `--ink` on glass | 6.0 | 4.8 |
+| `--ink` on a pane | 12.4 | 14.1 |
+| `--ink-2` on a pane | 5.9 | 7.3 |
+| `--danger` on a pane | 5.3 | 7.9 |
+| `--ink` on a selected row | 10.4 | 10.7 |
+| `--ink` on glass | 7.2 | 9.3 |
+| `--accent` on a pane (edges only) | 4.8 | 4.2 |
+| `--folder` on a pane (icons only) | 3.9 | 3.7 |
 
-- Text on glass uses `--ink` only. `--ink-2` is too weak there (2.9 and 2.8).
+- Text is never `--accent` or `--folder`. Red letters on black are hard to read, and red text would look like an error.
+- Text on glass uses `--ink` only. `--ink-2` is too weak there in light mode (3.4).
 - On a selected row, `--ink-2` becomes `--ink`.
+- `--danger` is red as well, so a dangerous button always says in words what it does.
+- File names have the weight 450 and other text 400. In dark mode that is 410 and 370, because light letters on black look heavier.
 
 ### Glass that floats over our own content
 
@@ -785,7 +815,7 @@ Measured on Bekir's laptop, in a release build, plugged in, with Defender on. Us
 
 **How windows open fast.** Klarsyn starts hidden when the user signs in (a setting) and always keeps one ready, hidden window. Opening shows that window and prepares the next. Closing hides. Starting `klarsyn.exe` again passes the folder to the running app through `single-instance` and exits.
 
-Build a small meter into development builds that shows the time from key press to painted rows.
+Development builds have a small meter in the status line that shows the time from key press to painted rows, for searches with two letters or more. `npm run tauri dev -- --release` has the meter too, with the speed of a finished build.
 
 ---
 
@@ -814,9 +844,20 @@ All text lives in `locales/en.ts` and `locales/da.ts`. The Danish file has the t
 | Index ready | {n} names, up to date | {n} navne, opdateret |
 | First scan | Reading the drive, {p}% done. Some files may be missing from the results until then. | Læser drevet, {p} % færdig. Der kan mangle filer i resultaterne indtil da. |
 | Behind | Catching up on {n} changes | Mangler at indlæse {n} ændringer |
+| Service stopped, until phase 3 | The search service isn't running. | Søgetjenesten kører ikke. |
 | Service stopped | The search service isn't running, so only this folder is searched. | Søgetjenesten kører ikke, så der søges kun i denne mappe. |
 | Button | Start it (asks for admin) | Start den (kræver administrator) |
-| No results | No file or folder has "{q}" in its name. | Ingen filer eller mapper har "{q}" i navnet. |
+| It didn't start | The search service couldn't be started. Installing Klarsyn again usually helps. | Søgetjenesten kunne ikke startes. Det hjælper som regel at installere Klarsyn igen. |
+| Another version | The search service is from another version of Klarsyn, so it must start again. | Søgetjenesten er fra en anden version af Klarsyn, så den skal startes igen. |
+| A drive can't be read | {drive} can't be read, so its files are missing from the results. | {drive} kan ikke læses, så filerne på drevet mangler i resultaterne. |
+| Headings | Names, System and app folders | Navne, System- og programmapper |
+| End of a long list | Only the first {n} are shown. Type more to find the rest. | Kun de første {n} vises. Skriv mere for at finde resten. |
+| A row that is gone | This file isn't there any more. | Filen findes ikke længere. |
+| Opening what is gone | "{name}" isn't there any more. It was moved, renamed or deleted. | "{name}" findes ikke længere. Den er flyttet, omdøbt eller slettet. |
+| Long path | The path of "{name}" is too long for the program that opens it. Show it in its folder, and move it to a shorter path. | Stien til "{name}" er for lang til det program, der skal åbne den. Vis den i mappen, og flyt den til en kortere sti. |
+| Windows says no | Windows couldn't open "{name}": {reason} | Windows kunne ikke åbne "{name}": {reason} |
+| Broken settings | Your settings couldn't be read, so Klarsyn started with the standard ones. The old file is kept as settings.broken.json. | Dine indstillinger kunne ikke læses, så Klarsyn startede med standardindstillingerne. Den gamle fil er gemt som settings.broken.json. |
+| No results, only when the index is complete | No file or folder has "{q}" in its name. | Ingen filer eller mapper har "{q}" i navnet. |
 | Empty folder | This folder is empty. | Mappen er tom. |
 | No access | Windows won't let you open this folder. | Du har ikke adgang til denne mappe. |
 | Drive pulled out | {name} was removed. | {name} er fjernet. |
@@ -835,7 +876,7 @@ Bekir reads the Danish lines before release.
 - **`service`:** the trust test from section 7 on a small virtual NTFS drive made with `diskpart`. Pipe tests as a normal user: a second pipe with the same name must fail, too long messages must be refused, and names from another profile must not come back.
 - **Text files for tests:** a `.docx` with a word cut into pieces, a PDF with words split over lines, a scanned PDF without text, one with a password, a broken one, and a very large text file.
 - **React:** Vitest for selection, keys and the search box, including answers that arrive in the wrong order.
-- **GitHub Actions** on `windows-latest` for every pull request, with two jobs side by side: `npm ci` with `npm run check`, and the virtual drive test (`cargo test -p klarsyn-service -- --ignored`). That machine runs as administrator, so the virtual drive works there. On a normal computer that test is skipped.
+- **GitHub Actions** on `windows-latest` for every pull request, with two jobs side by side: `npm ci` with `npm run check`, and the virtual drive test (`cargo test -p klarsyn-service -- --ignored`). That machine runs as administrator, so the virtual drive works there. On a normal computer that test is skipped. A second workflow builds the installer and tries it, but only when the service or the installer can have changed, because it takes long.
 
 ---
 
@@ -951,6 +992,8 @@ In this order, unless Bekir says otherwise:
 - **Release profile.** Tauri's template puts `[profile.release]` in `src-tauri/Cargo.toml`. In a workspace Cargo ignores it there, so move it to the top `Cargo.toml`.
 - **Panics close the app** in release builds. Return errors instead of using `unwrap` or `expect` outside tests.
 - **Volume paths.** `ntfs-reader` wants exactly `\\.\C:`. With a slash at the end, or as plain `C:`, it says "Access is denied" even for an administrator. Its paths start with `\\.\C:` too, so change them to `C:\` before showing them.
+- **Services are slow by default.** Windows saves power on them. Threads that somebody waits for must say so with `SetThreadInformation` and `ThreadPowerThrottling`.
+- **Named pipes.** Windows counts a pipe until both sides have closed it. With a limit in `max_instances`, a program that never closes its side would stop the service from making new ones. Count the connections ourselves.
 - **Shell calls need COM.** `IFileOperation`, the "Open with" window and icons need an STA thread with COM started. Never call them on Tauri's main thread.
 - **Defender** checks every file that is opened, so it affects builds, copies and the text index. Measure with it on, because that is how people use their PC.
 - **An "Application Control policy has blocked this file" error from cargo** means Smart App Control is on. It is a security setting, so ask Bekir. Don't change it.

@@ -1,5 +1,9 @@
 //! What was typed, split into parts and filters.
 
+use std::ops::Range;
+
+use unicode_normalization::char::is_combining_mark;
+
 use crate::fold::{ascii_spellings, fold_name};
 
 /// A search, ready to be compared with names.
@@ -15,6 +19,8 @@ pub struct Query {
     pub(crate) folders: Option<bool>,
     /// Folders the file must be in (`in:`).
     pub(crate) inside: Vec<String>,
+    /// Folders the file may not be in, because they are somebody else's.
+    pub(crate) hidden: Vec<String>,
     /// The parts of the name the way they were typed, to see if a name is exactly that.
     typed: String,
 }
@@ -37,6 +43,38 @@ impl Query {
             && self.extensions.is_empty()
             && self.folders.is_none()
             && self.inside.is_empty()
+    }
+
+    /// Leaves out everything in this folder, also from the count. It is a full path, or the last
+    /// part of one for a folder that every drive has.
+    pub fn hide(&mut self, folder: &str) {
+        self.hidden.push(fold_name(folder));
+    }
+
+    /// Where in a name the typed parts are, to show why it was found.
+    pub fn marks(&self, name: &str) -> Vec<Range<usize>> {
+        let forms = written_forms(name);
+        let mut marks: Vec<Range<usize>> = Vec::new();
+        for part in self.parts.iter().filter(|part| !part.whole_path) {
+            let forms = if part.is_plain() { &forms } else { &forms[..1] };
+            let fits = forms
+                .iter()
+                .find_map(|form| Some((form, part.places(&form.text)?)));
+            let (form, places) = fits.unwrap_or((&forms[0], Vec::new()));
+            // A letter such as "å" can be one byte or two in the name, and none is cut in half
+            let written =
+                |place: Range<usize>| form.from[place.start].start..form.from[place.end - 1].end;
+            marks.extend(places.into_iter().map(written));
+        }
+        marks.sort_by_key(|mark| mark.start);
+        marks.dedup_by(|next, last| {
+            let touches = next.start <= last.end;
+            if touches {
+                last.end = last.end.max(next.end);
+            }
+            touches
+        });
+        marks
     }
 
     /// A filter without a value is skipped, because the rest of it is still being typed.
@@ -94,6 +132,35 @@ fn words(text: &str) -> Vec<String> {
     words.push(word);
     words.retain(|word| !word.is_empty());
     words
+}
+
+/// A folded name that still knows where in the written name every byte of it comes from.
+#[derive(Default)]
+struct WrittenForm {
+    text: String,
+    from: Vec<Range<usize>>,
+}
+
+/// The folded name first, and then its plain-letter spellings.
+fn written_forms(name: &str) -> [WrittenForm; 3] {
+    let mut forms = <[WrittenForm; 3]>::default();
+    let mut starts = name.char_indices().filter(|(_, c)| !is_combining_mark(*c));
+    let mut start = 0;
+    starts.next();
+    while start < name.len() {
+        // One letter together with the accents that follow it
+        let end = starts.next().map_or(name.len(), |(at, _)| at);
+        let folded = fold_name(&name[start..end]);
+        let spellings = ascii_spellings(&folded);
+        let first = spellings.first().unwrap_or(&folded);
+        let last = spellings.last().unwrap_or(&folded);
+        for (form, letter) in forms.iter_mut().zip([&folded, first, last]) {
+            form.text.push_str(letter);
+            form.from.resize(form.text.len(), start..end);
+        }
+        start = end;
+    }
+    forms
 }
 
 /// Tries the folded text, and for plain letters also its plain-letter spellings.
@@ -156,6 +223,17 @@ impl Part {
         self.fit(folded).is_some()
     }
 
+    /// The first place of every piece, or `None` when they aren't all there in this order.
+    fn places(&self, text: &str) -> Option<Vec<Range<usize>>> {
+        let mut from = 0;
+        let mut place = |piece: &String| {
+            let (start, end) = find_piece(text, piece, from)?;
+            from = end;
+            Some(start..end)
+        };
+        self.pieces.iter().map(&mut place).collect()
+    }
+
     fn fit_form(&self, text: &str) -> Option<Fit> {
         let Some((first, rest)) = self.pieces.split_first() else {
             return Some(Fit::NameStart); // only stars
@@ -190,7 +268,15 @@ impl Part {
         let text = self.text.trim_end_matches('*');
         let text = text.strip_suffix('\\').unwrap_or(text);
         let end = text.rsplit(['\\', '*', '?']).next().unwrap_or_default();
-        any_form(folded, self.is_plain(), |form| form.contains(end))
+        // Right after a `\` only the start of a name will do, which leaves out nearly all of them
+        let starts = text[..text.len() - end.len()].ends_with('\\');
+        any_form(folded, self.is_plain(), |form| {
+            if starts {
+                form.starts_with(end)
+            } else {
+                form.contains(end)
+            }
+        })
     }
 }
 

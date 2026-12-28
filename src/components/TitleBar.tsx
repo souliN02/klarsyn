@@ -1,52 +1,58 @@
 import { CornersInIcon, MinusIcon, SquareIcon, XIcon } from "@phosphor-icons/react";
 import { type ReactNode, useEffect, useState } from "react";
 import { closeWindow, minimiseWindow, toggleMaximiseWindow, watchMaximised } from "../lib/api";
-import { en as text } from "../locales/en";
+import { useLanguage } from "../lib/language";
 
-export function TitleBar() {
+/** The top of the window: whatever is put in it, and Windows' three buttons. */
+export function TitleBar({ children }: { children: ReactNode }) {
+  const { text } = useLanguage();
   const [maximised, setMaximised] = useState(false);
   useEffect(() => watchMaximised(setMaximised), []);
 
   return (
-    <header data-tauri-drag-region className="flex h-11 shrink-0 justify-end text-ink">
-      <WindowButton label={text.minimise} hover="hover:bg-row-on" onClick={minimiseWindow}>
-        <MinusIcon />
-      </WindowButton>
-      <WindowButton
-        label={maximised ? text.restore : text.maximise}
-        hover="hover:bg-row-on"
-        onClick={toggleMaximiseWindow}
-      >
-        {maximised ? <CornersInIcon /> : <SquareIcon />}
-      </WindowButton>
-      <WindowButton
-        label={text.close}
-        hover="hover:bg-danger hover:text-on-accent"
-        onClick={closeWindow}
-      >
-        <XIcon />
-      </WindowButton>
+    <header data-tauri-drag-region className="flex h-15 shrink-0 items-center pl-3">
+      {children}
+      <BarButton label={text.minimise} onClick={minimiseWindow}>
+        <MinusIcon size={16} />
+      </BarButton>
+      <BarButton label={maximised ? text.restore : text.maximise} onClick={toggleMaximiseWindow}>
+        {maximised ? <CornersInIcon size={16} /> : <SquareIcon size={16} />}
+      </BarButton>
+      <BarButton label={text.close} onClick={closeWindow} isDanger>
+        <XIcon size={16} />
+      </BarButton>
     </header>
   );
 }
 
-type WindowButtonProps = {
+type BarButtonProps = {
   label: string;
-  hover: string;
-  onClick: () => void;
+  onClick?: () => void;
+  isDanger?: boolean;
+  /** The menu that the button opens. */
+  popoverTarget?: string;
   children: ReactNode;
 };
 
-function WindowButton({ label, hover, onClick, children }: WindowButtonProps) {
+/** The button itself reaches the edge of the window, so it can be hit without aiming. */
+export function BarButton({ label, onClick, isDanger, popoverTarget, children }: BarButtonProps) {
+  const colours = isDanger
+    ? "group-hover:bg-danger group-hover:text-on-accent"
+    : "group-hover:bg-row-hover group-active:bg-row-on";
   return (
     <button
       type="button"
       title={label}
       aria-label={label}
       onClick={onClick}
-      className={`grid w-12 place-items-center focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2 ${hover}`}
+      popoverTarget={popoverTarget}
+      className="group grid h-full w-10 shrink-0 place-items-center outline-none last:w-12 last:pr-2"
     >
-      {children}
+      <span
+        className={`grid size-9 place-items-center rounded-header group-focus-visible:outline-2 group-focus-visible:outline-accent ${colours}`}
+      >
+        {children}
+      </span>
     </button>
   );
 }

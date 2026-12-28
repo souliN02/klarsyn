@@ -1,12 +1,12 @@
 # Progress
 
-**Now:** phase 1 is done and waits in pull request #2. Phase 2 is next, in a new session, after the merge.
+**Now:** phase 2 is done and waits in pull request #3. Phase 3 is next, in a new session, after the merge.
 
 | Phase | State |
 |---|---|
 | 0 Project and two risk checks | Done |
 | 1 A name index you can trust | Done |
-| 2 The search window | |
+| 2 The search window | Done |
 | 3 Browsing | |
 | 4 Tabs and two panes | |
 | 5 File actions and right-click | |
@@ -18,9 +18,48 @@
 ## Good to know
 
 - **Vitest and `c:\`.** From a folder written with a small `c:`, Vitest says it "failed to find the current suite". It is an open bug in Vitest (#10692, #11872). Claude Code's shell can start there, so `cd` to the project with a capital `C:` before `npm run check`.
-- **`npm run release` doesn't work yet.** The `real-files` feature and `windows/hooks.nsh` come in phase 2, with the first installer.
 - **The trust test.** `npm run service:dev -- audit C:` compares the index with the drive. What the admin window prints is also in `target\service.log`.
+- **The installed service and `npm run service:dev`** use the same pipe, so only one of them can run. Stop the installed one first, in an admin terminal: `& "C:\Program Files\Klarsyn\klarsyn-service.exe" stop`.
+- **The window in development** talks to whichever of the two is running. Its status line shows how fast typing is. `npm run tauri dev -- --release` has the speed of a finished build.
+- **What needs the installed service** is tested by `scripts/test-installer.ps1`, only on GitHub's machine.
+- **GitHub runs the tests for free,** because the repo is public since 28 December 2026. When it was private, another project had used up the account's minutes.
 - **The virtual drive test** needs admin rights, so only CI runs it. It prints a seed. The environment variable `KLARSYN_SEED` makes the same random changes again.
+
+## Phase 2
+
+### Done when
+
+| Line | State |
+|---|---|
+| The typing target in section 14 is met | Yes, 95 of 100 key presses within 37 ms, measured on the installed app. The first installed version needed 75 ms, see `docs/benchmarks.md` |
+| Stopping the service gives the right message and the app keeps working | Yes, with a stand-in for the service that was stopped and started while the window was open. The window says it within a second, and shows results again by itself. Stopping the installed service is part of the installer test |
+| The pipe tests in section 17 pass | Yes, `cargo test -p klarsyn-service`, as a normal user |
+| `npm run release` makes an installer, and after installing it search works without an admin terminal | Yes. Bekir installed it on the laptop, and it had 2,221,699 names, up to date. On GitHub's machine `scripts/test-installer.ps1` also stops it, crashes it, installs over it and removes it |
+
+### Numbers
+
+| What | Number |
+|---|---|
+| A new file is found | 0.04 to 0.14 s after it was made, on GitHub's machine |
+| Memory of the installed service | 215 MB for 2.2 million names, which is 97 MB for a million. Section 14 allows 100. At most 282 MB since it started |
+| The installer | 2.2 MB |
+
+Bekir tried the installed app on 28 December. A new file on the desktop was there at once, Danish came without starting the window again, and the look fits the picture. He stopped the service in an admin terminal, and the button in the window started it again.
+
+**Still to see:** search after a restart of the laptop. The service is set to start with Windows, but nobody has restarted since it was installed. The first session after a restart can check it without admin rights: `Get-Service KlarsynSearch`.
+
+### What came out differently
+
+- **Windows slows services down** to save power, so every search in the installed service took one and a half times as long. Measure speed with the installed service, and not with a program that does the same.
+- **A program could have stopped the service** by never closing its side of the pipe. The test for eight connections found it.
+- **Opening files.** Windows' shell can't open everything it can list, see "Long and odd names" in section 11. The window says so when it happens.
+- **The new picture.** Bekir replaced `docs/look.png` during the phase. Red took the place of green, and section 13 has the new colours with their contrast.
+- **`Dokumenter`.** Windows runs in English here, but it still shows some folders under another name. `Public Documents` and `Start-up` are good for trying it.
+
+### For later phases
+
+- Results with rows stay as they were found until something is typed again. Phase 3 builds live updates for folders, and phase 4 makes the results an ordinary list. One of them should make results live too.
+- Phase 3 brings Windows' own icons, and the search in the current folder for when the service isn't running.
 
 ## Phase 1
 
@@ -49,7 +88,7 @@ Bekir tried the console on 28 December. A new file was there in the next search,
 
 The names that phase 0 couldn't explain are in folders that are closed to a normal user. With the right to make backups, the audit lists every one of them.
 
-### For phase 2
+### For phase 2 (all done, except one letter)
 
 - `Dokumenter` must find `Documents` (section 6). The app does that, so it isn't there yet.
 - The console follows only `C:`. The service must do it for every internal NTFS drive.
@@ -61,8 +100,6 @@ The names that phase 0 couldn't explain are in folders that are closed to a norm
 ### The laptop on 27 December 2026
 
 Intel i7-12700H, 16 GB memory, Windows 11 Home 26H2 (build 26300), one NTFS drive. Rust 1.101, Visual Studio Community 2026 with the C++ tools, Node 24.11.1, WebView2 148.
-
-`docs/look.png` is still missing.
 
 ### Done when
 

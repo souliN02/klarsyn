@@ -8,17 +8,20 @@ use std::{
     os::windows::ffi::OsStringExt,
     path::{Path, PathBuf},
     process::{Command, Output},
+    slice::from_ref,
     sync::atomic::{AtomicBool, Ordering::Relaxed},
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use klarsyn_core::{Details, Query, ROOT};
+use klarsyn_protocol::State;
 use ntfs_reader::Journal;
 
 use crate::{
     audit::audit,
-    drive::{Drive, State},
+    drive::Drive,
+    drives,
     files::{make_locked_folder, see_every_folder},
 };
 
@@ -314,7 +317,7 @@ fn the_index_of_a_busy_drive_is_complete() {
         let follower = scope.spawn(|| drive.follow(&mut log, &stop));
         let changes = scope.spawn(|| (0..10_000).for_each(|_| mess.change()));
         while !changes.is_finished() {
-            drive.search(&Query::parse("a"), 50);
+            drives::search(from_ref(&drive), &Query::parse("a"), 50, || false);
             if scanned.len() < 5 {
                 scanned.push(scan(&format!("scan {}", scanned.len())));
             }
@@ -363,8 +366,10 @@ fn the_index_of_a_busy_drive_is_complete() {
         fs::write(&path, vec![b'x'; size]).unwrap();
         drive.catch_up(&mut log).unwrap();
         // The second time it was read a moment ago, so it stays marked as old
-        let rows = drive.search(&Query::parse("size.txt"), 9).rows;
-        assert_eq!((rows[0].details.size, rows[0].details.old), (3, size == 5));
+        let query = Query::parse("size.txt");
+        let (_, rows) = drives::search(from_ref(&drive), &query, 9, || false).unwrap();
+        let details = rows[0].as_ref().unwrap().details;
+        assert_eq!((details.size, details.old), (3, size == 5));
     }
 
     println!("-- The test itself notices what is wrong");

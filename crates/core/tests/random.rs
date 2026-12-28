@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use klarsyn_core::{Details, Index, Query, ROOT, ascii_spellings, fold_name};
+use klarsyn_core::{Details, Index, Query, ROOT, ascii_spellings, fold_name, search};
 use proptest::{collection::vec, prelude::*, sample::select};
 
 const FOLDER: u32 = 0x10;
@@ -308,6 +308,7 @@ proptest! {
         changes in vec(change(), 1..80),
         queries in vec(query(), 12),
         ask_in_between in any::<bool>(),
+        hide in 0..FILES,
     ) {
         let mut index = Index::new("C:");
         let mut plain = Plain::default();
@@ -355,12 +356,22 @@ proptest! {
         }
         prop_assert_eq!(index.len(), plain.0.values().map(|file| file.names.len()).sum::<usize>());
 
+        // A third of the time there is a folder that belongs to somebody else
+        let hide = plain.0.contains_key(&id(hide, used[hide as usize])).then_some(hide);
+        let hide = hide.filter(|hide| is_folder(*hide)).map(|hide| id(hide, used[hide as usize]));
+        let hidden = hide.and_then(|folder| Some(plain.paths(folder).pop()?.1));
         for typed in &queries {
-            let results = index.search(&Query::parse(typed), usize::MAX);
+            let mut query = Query::parse(typed);
+            hidden.iter().for_each(|folder| query.hide(folder));
+            let is_hidden = |path: &str| {
+                let inside = hidden.as_ref().map(|folder| fold_name(folder) + "\\");
+                inside.is_some_and(|inside| fold_name(path).starts_with(&inside))
+            };
+            let results = index.search(&query, usize::MAX);
             let mut expected = Vec::new();
             for (&id, file) in &plain.0 {
                 for (name, path, system) in plain.paths(id) {
-                    if belongs(typed, &name, &path, file.is_folder) {
+                    if belongs(typed, &name, &path, file.is_folder) && !is_hidden(&path) {
                         expected.push((path, id, system));
                     }
                 }
@@ -374,10 +385,23 @@ proptest! {
             prop_assert_eq!(&found, &names, "typed: {:?}", typed);
             prop_assert_eq!(results.total, names.len());
 
-            // The first rows are the same whether many or few are asked for
-            let few = index.search(&Query::parse(typed), 3);
-            prop_assert_eq!(&few.rows[..], &results.rows[..results.rows.len().min(3)]);
-            prop_assert_eq!(few.total, results.total);
+            // Marks are whole letters of the name, one after the other
+            for row in &results.rows {
+                let name = row.path.rsplit('\\').next().unwrap();
+                let mut end = 0;
+                for mark in query.marks(name) {
+                    prop_assert!(name.get(mark.clone()).is_some_and(|text| !text.is_empty()));
+                    prop_assert!(mark.start >= end);
+                    end = mark.end;
+                }
+            }
+
+            // Page by page it is the same list
+            let mut hits = search(&[&index], &query, || false).unwrap();
+            let pages = [0..3, 3..4, 4..usize::MAX].map(|page| hits.rows(&[&index], page).unwrap());
+            let pages: Vec<_> = pages.concat().into_iter().flatten().collect();
+            prop_assert_eq!(&pages, &results.rows);
+            prop_assert_eq!(hits.total(), results.total);
 
             // System folders come last, and all of those rows really are in one
             let system: BTreeSet<_> =
