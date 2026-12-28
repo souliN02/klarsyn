@@ -1,15 +1,15 @@
-//! The Windows calls that Rust's own library doesn't have. All of them only read, except the one
-//! that makes the folder for the saved index.
+//! The Windows calls about files and drives that Rust's own library doesn't have. All of them only
+//! read, except the ones that make and remove the folder for the saved index.
 
 use std::{
     fs::{self, File},
     io,
     mem::offset_of,
     os::windows::{
-        fs::MetadataExt,
+        fs::{MetadataExt, OpenOptionsExt},
         io::{AsRawHandle, FromRawHandle},
     },
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use klarsyn_core::Details;
@@ -34,16 +34,24 @@ use windows::{
             SECURITY_ATTRIBUTES, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
         },
         Storage::FileSystem::{
-            CreateDirectoryW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            BusTypeUsb, CreateDirectoryW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
             FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0, FILE_SHARE_DELETE, FILE_SHARE_READ,
-            FILE_SHARE_WRITE, FileIdType, OpenFileById,
+            FILE_SHARE_WRITE, FileIdType, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
+            OpenFileById,
         },
         System::{
-            IO::IO_STATUS_BLOCK,
+            Com::CoTaskMemFree,
+            IO::{DeviceIoControl, IO_STATUS_BLOCK},
+            Ioctl::{
+                IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_DEVICE_DESCRIPTOR,
+                STORAGE_PROPERTY_QUERY, StorageDeviceProperty,
+            },
             Threading::{GetCurrentProcess, OpenProcessToken},
+            WindowsProgramming::DRIVE_FIXED,
         },
+        UI::Shell::{KF_FLAG_DEFAULT, SHGetKnownFolderPath},
     },
-    core::{HSTRING, Owned, PWSTR},
+    core::{GUID, HSTRING, Owned, PWSTR},
 };
 
 /// Finds files on one drive by their id.
@@ -145,6 +153,74 @@ fn read_links(bytes: &[u8]) -> Option<Vec<(u64, String)>> {
     Some(names)
 }
 
+/// Where Windows keeps something, such as `FOLDERID_ProgramData`.
+pub fn known_folder(id: &GUID) -> windows::core::Result<PathBuf> {
+    // SAFETY: Windows made the text, which ends with a zero, and it is given back right after it
+    // was copied.
+    unsafe {
+        let path = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None)?;
+        let copy = PathBuf::from(String::from_utf16_lossy(path.as_wide()));
+        CoTaskMemFree(Some(path.0.cast()));
+        Ok(copy)
+    }
+}
+
+/// The NTFS drives that are built in, such as `C:`. USB drives can be pulled out, and an open drive
+/// can't, so those must be handled in another way.
+pub fn internal_drives() -> Vec<String> {
+    // SAFETY: the call takes nothing and gives back a number.
+    let known = unsafe { GetLogicalDrives() };
+    let letters = ('A'..='Z').enumerate();
+    let letters = letters.filter(|(bit, _)| known >> bit & 1 == 1);
+    let drives = letters.map(|(_, letter)| format!("{letter}:"));
+    drives.filter(|drive| is_internal(drive)).collect()
+}
+
+fn is_internal(drive: &str) -> bool {
+    let top = HSTRING::from(format!("{drive}\\"));
+    let mut system = [0; 16];
+    // SAFETY: the path ends with a zero, and the call gets the size of `system` with it.
+    let (kind, known) = unsafe {
+        let known = GetVolumeInformationW(&top, None, None, None, None, Some(&mut system));
+        (GetDriveTypeW(&top), known)
+    };
+    kind == DRIVE_FIXED
+        && known.is_ok()
+        && String::from_utf16_lossy(&system).trim_end_matches('\0') == "NTFS"
+        && !is_usb(drive).unwrap_or(false)
+}
+
+/// Windows calls most USB hard drives "fixed", so this asks how the drive is connected.
+fn is_usb(drive: &str) -> io::Result<bool> {
+    // Asking needs no access rights to the drive itself
+    let drive = File::options()
+        .access_mode(0)
+        .open(format!(r"\\.\{drive}"))?;
+    let question = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceProperty,
+        QueryType: PropertyStandardQuery,
+        ..Default::default()
+    };
+    // The names of the maker and the model come after the part that is read here
+    let mut answer = [0_u64; 128];
+    // SAFETY: both sizes are right, both buffers live until the call is over, and the drive is open.
+    unsafe {
+        DeviceIoControl(
+            HANDLE(drive.as_raw_handle()),
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            Some((&raw const question).cast()),
+            size_of_val(&question) as u32,
+            Some(answer.as_mut_ptr().cast()),
+            size_of_val(&answer) as u32,
+            Some(&mut 0),
+            None,
+        )?
+    };
+    // SAFETY: the buffer is larger than the struct and aligned for it, and zeros are valid in it.
+    let answer = unsafe { &*answer.as_ptr().cast::<STORAGE_DEVICE_DESCRIPTOR>() };
+    Ok(answer.BusType == BusTypeUsb)
+}
+
 /// Lets this program see into folders that are closed even to administrators. Backup programs use
 /// the same right, and it is only good for reading.
 pub fn see_every_folder() -> windows::core::Result<()> {
@@ -170,34 +246,41 @@ pub fn see_every_folder() -> windows::core::Result<()> {
 /// Owned by the administrators, who can open it together with Windows itself. Nobody else can.
 const LOCKED: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 
-/// Makes a folder that only Windows and administrators can open. Any program can make folders in
-/// `C:\ProgramData`, so one that is already there must have exactly these rights. Otherwise
-/// another program could have put a false index in it.
-pub fn make_locked_folder(path: &Path) -> io::Result<()> {
+/// Turns the short form of who may do what into the form that Windows' functions take.
+pub fn rights(text: &str) -> windows::core::Result<Owned<HLOCAL>> {
     let mut descriptor = PSECURITY_DESCRIPTOR::default();
-    let rights = HSTRING::from(LOCKED);
     // SAFETY: the text ends with a zero, and `descriptor` is ours to fill in.
     unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            &rights,
+            &HSTRING::from(text),
             SDDL_REVISION_1,
             &mut descriptor,
             None,
         )?
     };
     // SAFETY: Windows made this memory with `LocalAlloc`, and only this owner frees it.
-    let descriptor = unsafe { Owned::new(HLOCAL(descriptor.0)) };
-    let attributes = SECURITY_ATTRIBUTES {
+    Ok(unsafe { Owned::new(HLOCAL(descriptor.0)) })
+}
+
+/// For making something with these rights. It can't be used after `rights` is gone.
+pub fn attributes(rights: &Owned<HLOCAL>) -> SECURITY_ATTRIBUTES {
+    SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: descriptor.0,
+        lpSecurityDescriptor: rights.0,
         bInheritHandle: false.into(),
-    };
-    // SAFETY: the path ends with a zero, and the descriptor lives until the end of this function.
-    let made = unsafe { CreateDirectoryW(&HSTRING::from(path), Some(&attributes)) };
+    }
+}
+
+/// Makes a folder that only Windows and administrators can open. Any program can make folders in
+/// `C:\ProgramData`, so one that is already there must have exactly these rights. Otherwise
+/// another program could have put a false index in it.
+pub fn make_locked_folder(path: &Path) -> io::Result<()> {
+    let rights = rights(LOCKED)?;
+    // SAFETY: the path ends with a zero, and the rights live until the end of this function.
+    let made = unsafe { CreateDirectoryW(&HSTRING::from(path), Some(&attributes(&rights))) };
     match made {
         Err(error) if error.code() == ERROR_ALREADY_EXISTS.to_hresult() => {
-            // A link counts as a folder nowhere in Rust's library, so this refuses those too
-            if fs::symlink_metadata(path)?.is_dir() && rights_of(path)? == LOCKED {
+            if is_locked_folder(path)? {
                 return Ok(());
             }
             let reason = format!("{} was made by another program", path.display());
@@ -205,6 +288,20 @@ pub fn make_locked_folder(path: &Path) -> io::Result<()> {
         }
         other => Ok(other?),
     }
+}
+
+/// Removes the folder with everything in it, but only if it is the one that this program made.
+pub fn remove_locked_folder(path: &Path) -> io::Result<()> {
+    match is_locked_folder(path) {
+        Ok(true) => fs::remove_dir_all(path),
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// A link counts as a folder nowhere in Rust's library, so this says no to those too.
+fn is_locked_folder(path: &Path) -> io::Result<bool> {
+    Ok(fs::symlink_metadata(path)?.is_dir() && rights_of(path)? == LOCKED)
 }
 
 /// Who owns a folder and who can open it, in the same short form as `LOCKED`.
@@ -248,7 +345,9 @@ fn rights_of(path: &Path) -> windows::core::Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt, path::PathBuf};
+    use std::fs::OpenOptions;
+
+    use windows::Win32::UI::Shell::FOLDERID_Windows;
 
     use super::*;
 
@@ -317,7 +416,19 @@ mod tests {
         let folder = sandbox("not locked");
         let refused = make_locked_folder(&folder).unwrap_err();
         assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+        remove_locked_folder(&folder).unwrap();
+        assert!(folder.exists(), "it isn't ours, so it must stay");
         fs::remove_dir(&folder).unwrap();
+        remove_locked_folder(&folder).unwrap();
+    }
+
+    #[test]
+    fn finds_the_drive_that_windows_is_on() {
+        let windows = known_folder(&FOLDERID_Windows).unwrap();
+        let drive = windows.to_str().unwrap()[..2].to_owned();
+        assert!(internal_drives().contains(&drive), "{drive} is missing");
+        assert!(!is_usb(&drive).unwrap());
+        assert!(is_usb("no drive").is_err());
     }
 
     #[test]

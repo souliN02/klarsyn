@@ -2,7 +2,6 @@
 
 use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
-    fmt,
     fs::{self, File},
     io,
     path::{Path, PathBuf},
@@ -15,16 +14,21 @@ use std::{
     time::{Duration, Instant},
 };
 
-use klarsyn_core::{Details, Full, Index, LoadError, Position, Query, Results, Row};
+use klarsyn_core::{Details, Full, Index, LoadError, Position, Row};
+use klarsyn_protocol::State;
 use ntfs_reader::{
     HistorySize, Journal, JournalOptions, JournalPosition, MftScan, NextUsn, NtfsFile,
     NtfsReaderError, Volume,
 };
-use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+use tracing::{error, info, warn};
+use windows::Win32::{
+    Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY,
+    UI::Shell::{FOLDERID_ProgramData, FOLDERID_System},
+};
 
 use crate::{
     changes::{Change, apply},
-    files::{Files, seconds},
+    files::{Files, known_folder, seconds},
 };
 
 /// How often the change log is read.
@@ -39,13 +43,23 @@ const CHANGE: u64 = 110;
 const SAVE_AFTER: i64 = 8 << 20;
 /// A file that is written all the time isn't asked for its size more often than this.
 const DETAILS_LAST: Duration = Duration::from_secs(30);
-// shortcut: Windows is on C:, ask Windows for its folders when Klarsyn must run on other setups
-const FSUTIL: &str = r"C:\Windows\System32\fsutil.exe";
+/// How long to wait before a drive that can't be read is tried again.
+const TRY_AGAIN: Duration = Duration::from_secs(60);
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("Reading the drive needs admin rights. Start this with: npm run service:dev")]
+    #[error("This needs admin rights. In development, start it with: npm run service:dev")]
     NotAdmin,
+    #[error("The search service is running already. Stop it first with: klarsyn-service stop")]
+    AlreadyRunning,
+    #[error("The service must be in {0}, where other programs can't change it")]
+    NotInProgramFiles(PathBuf),
+    #[error("Windows is still busy with the service. Try it again in a minute")]
+    TooSlow,
+    #[error("Windows refused that: {0}")]
+    Service(windows_service::Error),
+    #[error("NOT PASSED")]
+    NotPassed,
     #[error("The drive can't be read: {0}")]
     Drive(NtfsReaderError),
     #[error("Windows couldn't make a change log on {0}")]
@@ -57,7 +71,31 @@ pub enum Error {
     #[error(transparent)]
     Load(#[from] LoadError),
     #[error(transparent)]
-    Io(#[from] io::Error),
+    Io(io::Error),
+}
+
+impl From<io::Error> for Error {
+    fn from(error: io::Error) -> Self {
+        match error.kind() {
+            io::ErrorKind::PermissionDenied if error.raw_os_error().is_some() => Self::NotAdmin,
+            _ => Self::Io(error),
+        }
+    }
+}
+
+impl From<windows::core::Error> for Error {
+    fn from(error: windows::core::Error) -> Self {
+        io::Error::from(error).into()
+    }
+}
+
+impl From<windows_service::Error> for Error {
+    fn from(error: windows_service::Error) -> Self {
+        match error {
+            windows_service::Error::Winapi(error) => error.into(),
+            other => Self::Service(other),
+        }
+    }
 }
 
 impl From<NtfsReaderError> for Error {
@@ -69,28 +107,10 @@ impl From<NtfsReaderError> for Error {
     }
 }
 
-/// How complete the index is. Every answer says this, so nobody thinks a file is gone while it
-/// just isn't in the index yet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum State {
-    /// How many percent of the drive is read.
-    Building(u8),
-    /// About how many changes are still to be read.
-    CatchingUp(u64),
-    UpToDate,
-}
-
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Building(percent) => write!(
-                f,
-                "reading the drive, {percent}% done, so some files may be missing"
-            ),
-            Self::CatchingUp(changes) => write!(f, "catching up on {changes} changes"),
-            Self::UpToDate => write!(f, "up to date"),
-        }
-    }
+/// Where the index is saved. Only Windows and administrators can open it, because it holds the
+/// names of everybody's files.
+pub fn saved_folder() -> Result<PathBuf, Error> {
+    Ok(known_folder(&FOLDERID_ProgramData)?.join("Klarsyn"))
 }
 
 pub struct Drive {
@@ -123,7 +143,7 @@ impl Drive {
     }
 
     pub fn state(&self) -> State {
-        *lock(&self.state)
+        lock(&self.state).clone()
     }
 
     pub fn index(&self) -> RwLockReadGuard<'_, Index> {
@@ -134,30 +154,12 @@ impl Drive {
         self.index.write().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Finds names. A row with an old size or date is read again, and because a new date can
-    /// change the order, the search is done again too.
-    pub fn search(&self, query: &Query, limit: usize) -> Results {
-        for _ in 0..3 {
-            let results = self.index().search(query, limit);
-            let newer = self.read_old_details(&results.rows);
-            if newer.is_empty() {
-                return results;
-            }
-            let mut index = self.index_mut();
-            for (row, details) in newer {
-                // Unless the file was changed again since the search
-                if index.details(row.id) == Some(row.details) {
-                    index.set_details(row.id, details);
-                }
-            }
-        }
-        self.index().search(query, limit)
-    }
-
-    fn read_old_details<'a>(&self, rows: &'a [Row]) -> Vec<(&'a Row, Details)> {
+    /// Reads the size and date again of the rows where they have changed. Says whether there were
+    /// any.
+    pub fn read_old_details<'a>(&self, rows: impl Iterator<Item = &'a Row>) -> bool {
         let mut read = lock(&self.details_read);
         read.retain(|_, when| when.elapsed() < DETAILS_LAST);
-        let old = rows.iter().filter(|row| row.details.old);
+        let old = rows.filter(|row| row.details.old);
         let old = old.filter(|row| match read.entry(row.id) {
             Entry::Occupied(_) => false,
             Entry::Vacant(entry) => {
@@ -165,8 +167,39 @@ impl Drive {
                 true
             }
         });
-        old.filter_map(|row| Some((row, self.files.details(row.id)?)))
-            .collect()
+        let old: Vec<&Row> = old.collect();
+        drop(read);
+        // Without a lock, because this waits for the disk
+        let newer = old
+            .iter()
+            .filter_map(|row| Some((row, self.files.details(row.id)?)));
+        let newer: Vec<(&&Row, Details)> = newer.collect();
+        if newer.is_empty() {
+            return false;
+        }
+        let mut index = self.index_mut();
+        for (row, details) in newer {
+            // Unless the file was changed again since the search
+            if index.details(row.id) == Some(row.details) {
+                index.set_details(row.id, details);
+            }
+        }
+        true
+    }
+
+    /// Makes the index complete and keeps it that way until `stop` is set. The state always says
+    /// so when that doesn't work.
+    pub fn keep_up(&self, stop: &AtomicBool) {
+        while !stop.load(Relaxed) {
+            let done = self.open().and_then(|mut log| self.follow(&mut log, stop));
+            let Err(reason) = done else { return };
+            error!("{} can't be followed: {reason}", self.name);
+            self.set_state(State::Failed(self.name.clone()));
+            let start = Instant::now();
+            while start.elapsed() < TRY_AGAIN && !stop.load(Relaxed) {
+                thread::sleep(WAIT);
+            }
+        }
     }
 
     /// Makes the index complete, and gives back the change log from where it goes on.
@@ -176,7 +209,7 @@ impl Drive {
             Err(Error::NotAdmin) => Err(Error::NotAdmin),
             // No saved index, or the log no longer reaches back to it
             Err(reason) => {
-                println!("Reading all of {}, because: {reason}", self.name);
+                info!("Reading all of {}, because: {reason}", self.name);
                 self.scan()
             }
         }
@@ -193,7 +226,7 @@ impl Drive {
             journal_id: log,
             usn: at,
         }))?;
-        println!("Loaded {} names in {:.1?}", index.len(), start.elapsed());
+        info!("Loaded {} names in {:.1?}", index.len(), start.elapsed());
         *self.index_mut() = index;
         self.catch_up(&mut log)?;
         // The saved index never gets far behind this way, also when the computer is never shut
@@ -224,7 +257,7 @@ impl Drive {
             let unreadable = scan.corrupt_records();
             drop(scan);
             let names = self.index().len();
-            println!(
+            info!(
                 "Read {names} names in {:.1?}, {unreadable} unreadable",
                 start.elapsed()
             );
@@ -262,7 +295,7 @@ impl Drive {
                 }
                 self.set_state(State::UpToDate);
                 if changes > 10_000 {
-                    println!("Read {changes} changes in {:.1?}", start.elapsed());
+                    info!("Read {changes} changes in {:.1?}", start.elapsed());
                 }
                 return Ok(());
             }
@@ -311,7 +344,7 @@ impl Drive {
         let mut saved = log.next_usn();
         while !stop.load(Relaxed) {
             if let Err(error) = self.catch_up(log) {
-                println!("Reading all of {} again, because: {error}", self.name);
+                warn!("Reading all of {} again, because: {error}", self.name);
                 *log = self.scan()?;
                 saved = log.next_usn();
             } else if log.next_usn() - saved > SAVE_AFTER {
@@ -335,14 +368,14 @@ impl Drive {
         let megabytes = file.metadata()?.len() >> 20;
         drop(file);
         fs::rename(&new, &self.saved)?;
-        println!("Saved {megabytes} MB in {:.1?}", start.elapsed());
+        info!("Saved {megabytes} MB in {:.1?}", start.elapsed());
         Ok(())
     }
 
     /// Without a saved index everything still works. Only the next start takes longer.
     fn try_to_save(&self) {
         if let Err(error) = self.save() {
-            println!("The index couldn't be saved: {error}");
+            warn!("The index couldn't be saved: {error}");
         }
     }
 
@@ -382,8 +415,9 @@ impl Drive {
             "a=8388608",
             &self.name,
         ];
+        let fsutil = known_folder(&FOLDERID_System)?.join("fsutil.exe");
         for arguments in [&make[..], &["volume", "flush", &self.name]] {
-            let done = Command::new(FSUTIL)
+            let done = Command::new(&fsutil)
                 .args(arguments)
                 .stdout(Stdio::null())
                 .status()?;
@@ -412,6 +446,31 @@ fn volume_path(name: &str) -> String {
 /// A crash while a lock is held can't happen in release builds, because there it ends the program.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+impl Drive {
+    /// A drive for tests without admin rights. Only its index is real.
+    pub fn with(index: Index, name: &str) -> Self {
+        use std::os::windows::fs::OpenOptionsExt;
+        let any_folder = File::options()
+            .read(true)
+            .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS
+            .open(std::env::temp_dir())
+            .unwrap();
+        Self {
+            name: name.into(),
+            saved: PathBuf::new(),
+            files: Files::on_the_drive_of(any_folder),
+            index: RwLock::new(index),
+            state: Mutex::new(State::UpToDate),
+            details_read: Mutex::default(),
+        }
+    }
+
+    pub fn is_now(&self, state: State) {
+        self.set_state(state);
+    }
 }
 
 /// Adds every name of a file in the file table.
