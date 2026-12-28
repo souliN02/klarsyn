@@ -43,6 +43,8 @@
 - A button in the pane header pins the open folder.
 - The search examples are behind a small "?" in the search field.
 
+Bekir installed it over the phase 2 version on 29 December and finds that it looks good and feels fast.
+
 ### What came out differently
 
 - **No `notify`.** While a folder is watched, nobody can rename the one above it. Explorer has that problem too. Klarsyn looks at the date of the folder instead.
