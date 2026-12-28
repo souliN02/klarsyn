@@ -1,12 +1,12 @@
 # Progress
 
-**Now:** phase 2 is built and waits in pull request #3 for the hand tests on the laptop.
+**Now:** phase 2 is done and waits in pull request #3. Phase 3 is next, in a new session, after the merge.
 
 | Phase | State |
 |---|---|
 | 0 Project and two risk checks | Done |
 | 1 A name index you can trust | Done |
-| 2 The search window | Built, not tried by hand yet |
+| 2 The search window | Done |
 | 3 Browsing | |
 | 4 Tabs and two panes | |
 | 5 File actions and right-click | |
@@ -22,7 +22,7 @@
 - **The installed service and `npm run service:dev`** use the same pipe, so only one of them can run. Stop the installed one first, in an admin terminal: `& "C:\Program Files\Klarsyn\klarsyn-service.exe" stop`.
 - **The window in development** talks to whichever of the two is running. Its status line shows how fast typing is. `npm run tauri dev -- --release` has the speed of a finished build.
 - **What needs the installed service** is tested by `scripts/test-installer.ps1`, only on GitHub's machine.
-- **GitHub starts no runs until about 1 January 2027,** because another project used up what the account includes. The trust test and the installer test need admin rights, so they have to wait. Run both workflows again, and merge pull request #3 only when they are green. Everything else runs with `npm run check`.
+- **GitHub runs the tests for free,** because the repo is public since 28 December 2026. When it was private, another project had used up the account's minutes.
 - **The virtual drive test** needs admin rights, so only CI runs it. It prints a seed. The environment variable `KLARSYN_SEED` makes the same random changes again.
 
 ## Phase 2
@@ -31,13 +31,22 @@
 
 | Line | State |
 |---|---|
-| The typing target in section 14 is met | Yes, 95 of 100 key presses within 41 ms, see `docs/benchmarks.md`. That was with a copy of the names. To be repeated with the installed service |
-| Stopping the service gives the right message and the app keeps working | Yes. The window says it within a second, and shows results again by itself when the service is back |
+| The typing target in section 14 is met | Yes, 95 of 100 key presses within 37 ms, measured on the installed app. The first installed version needed 75 ms, see `docs/benchmarks.md` |
+| Stopping the service gives the right message and the app keeps working | Yes, with a stand-in for the service that was stopped and started while the window was open. The window says it within a second, and shows results again by itself. Stopping the installed service is part of the installer test |
 | The pipe tests in section 17 pass | Yes, `cargo test -p klarsyn-service`, as a normal user |
-| `npm run release` makes an installer, and after installing it search works without an admin terminal | Almost. The command makes the installer, on the laptop too. On GitHub's machine it installed, started again after a crash, updated and uninstalled on 28 December, but the check that a new file is found couldn't fail in that run. The fixed script hasn't run yet. Bekir's laptop has to show it |
+| `npm run release` makes an installer, and after installing it search works without an admin terminal | Yes. Bekir installed it on the laptop, and it had 2,221,699 names, up to date. On GitHub's machine `scripts/test-installer.ps1` also stops it, crashes it, installs over it and removes it |
+
+### Numbers
+
+| What | Number |
+|---|---|
+| A new file is found | 0.04 to 0.14 s after it was made, on GitHub's machine |
+| Memory of the installed service | 215 MB for 2.2 million names, which is 97 MB for a million. Section 14 allows 100. At most 282 MB since it started |
+| The installer | 2.2 MB |
 
 ### What came out differently
 
+- **Windows slows services down** to save power, so every search in the installed service took one and a half times as long. Measure speed with the installed service, and not with a program that does the same.
 - **A program could have stopped the service** by never closing its side of the pipe. The test for eight connections found it.
 - **Opening files.** Windows' shell can't open everything it can list, see "Long and odd names" in section 11. The window says so when it happens.
 - **The new picture.** Bekir replaced `docs/look.png` during the phase. Red took the place of green, and section 13 has the new colours with their contrast.

@@ -992,6 +992,7 @@ In this order, unless Bekir says otherwise:
 - **Release profile.** Tauri's template puts `[profile.release]` in `src-tauri/Cargo.toml`. In a workspace Cargo ignores it there, so move it to the top `Cargo.toml`.
 - **Panics close the app** in release builds. Return errors instead of using `unwrap` or `expect` outside tests.
 - **Volume paths.** `ntfs-reader` wants exactly `\\.\C:`. With a slash at the end, or as plain `C:`, it says "Access is denied" even for an administrator. Its paths start with `\\.\C:` too, so change them to `C:\` before showing them.
+- **Services are slow by default.** Windows saves power on them. Threads that somebody waits for must say so with `SetThreadInformation` and `ThreadPowerThrottling`.
 - **Named pipes.** Windows counts a pipe until both sides have closed it. With a limit in `max_instances`, a program that never closes its side would stop the service from making new ones. Count the connections ourselves.
 - **Shell calls need COM.** `IFileOperation`, the "Open with" window and icons need an STA thread with COM started. Never call them on Tauri's main thread.
 - **Defender** checks every file that is opened, so it affects builds, copies and the text index. Measure with it on, because that is how people use their PC.
