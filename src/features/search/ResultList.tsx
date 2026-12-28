@@ -1,9 +1,9 @@
 import { FolderOpenIcon } from "@phosphor-icons/react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { type MouseEvent, memo, useEffect, useLayoutEffect, useMemo, useRef } from "react";
+import { FileIcon } from "../../components/FileIcon";
 import { useLanguage } from "../../lib/language";
 import type { Item } from "../../lib/rust/Item";
-import { FileIcon } from "./FileIcon";
 import { HEADING, layout, ROW } from "./layout";
 import type { Search, View } from "./search";
 
@@ -56,60 +56,56 @@ export function ResultList(props: ResultListProps) {
   }, [search, first, last, list.id]);
 
   return (
-    <>
-      <h1 className="glass glass-over-content absolute inset-x-2 top-2 z-10 flex h-9.5 items-center truncate rounded-header px-4 font-semibold">
-        {text.resultsFor(list.query.trim())}
-      </h1>
-      <div ref={box} className="pane-scroll flex-1 overflow-y-scroll" tabIndex={-1}>
-        <div
-          id="results"
-          role="listbox"
-          aria-label={text.resultsFor(list.query.trim())}
-          tabIndex={-1}
-          className="relative"
-          style={{ height: virtual.getTotalSize() }}
-        >
-          {shown.map(({ index, start, size }) => {
-            const line = lines.at(index);
-            const place = { top: start, height: size };
-            if (line.is === "row") {
-              return (
-                <Result
-                  key={`row ${line.row}`}
-                  row={line.row}
-                  rows={total}
-                  top={start}
-                  item={search.row(line.row)}
-                  isSelected={line.row === selected}
-                  onSelect={onSelect}
-                  onOpen={onOpen}
-                  onShowInFolder={onShowInFolder}
-                />
-              );
-            }
+    <div ref={box} className="pane-scroll flex-1 overflow-y-scroll" tabIndex={-1}>
+      <div
+        id="results"
+        role="listbox"
+        aria-label={text.resultsFor(list.query.trim())}
+        tabIndex={-1}
+        className="relative"
+        style={{ height: virtual.getTotalSize() }}
+      >
+        {shown.map(({ index, start, size }) => {
+          const line = lines.at(index);
+          const place = { top: start, height: size };
+          if (line.is === "row") {
             return (
-              <div
-                key={line.is}
-                role="presentation"
-                style={place}
-                className="absolute right-3 left-5 flex items-end justify-between pb-1.5 text-second"
-              >
-                {line.is === "end" ? (
-                  <span className="text-ink-2">{text.moreThanShown(number(lines.rows))}</span>
-                ) : (
-                  <>
-                    <span className="font-semibold">
-                      {line.is === "names" ? text.names : text.systemFolders}
-                    </span>
-                    <span className="text-ink-2">{text.files(line.files, number(line.files))}</span>
-                  </>
-                )}
-              </div>
+              <Result
+                key={`row ${line.row}`}
+                row={line.row}
+                rows={total}
+                top={start}
+                item={search.row(line.row)}
+                isSelected={line.row === selected}
+                isStill={!virtual.isScrolling}
+                onSelect={onSelect}
+                onOpen={onOpen}
+                onShowInFolder={onShowInFolder}
+              />
             );
-          })}
-        </div>
+          }
+          return (
+            <div
+              key={line.is}
+              role="presentation"
+              style={place}
+              className="absolute right-3 left-5 flex items-end justify-between pb-1.5 text-second"
+            >
+              {line.is === "end" ? (
+                <span className="text-ink-2">{text.moreThanShown(number(lines.rows))}</span>
+              ) : (
+                <>
+                  <span className="font-semibold">
+                    {line.is === "names" ? text.names : text.systemFolders}
+                  </span>
+                  <span className="text-ink-2">{text.files(line.files, number(line.files))}</span>
+                </>
+              )}
+            </div>
+          );
+        })}
       </div>
-    </>
+    </div>
   );
 }
 
@@ -119,10 +115,11 @@ type ResultProps = Pick<ResultListProps, "onSelect" | "onOpen" | "onShowInFolder
   top: number;
   item: Item | null | undefined;
   isSelected: boolean;
+  isStill: boolean;
 };
 
 const Result = memo(function Result(props: ResultProps) {
-  const { row, rows, top, item, isSelected, onSelect, onOpen, onShowInFolder } = props;
+  const { row, rows, top, item, isSelected, isStill, onSelect, onOpen, onShowInFolder } = props;
   const { text, size, date } = useLanguage();
   const showInFolder = (event: MouseEvent) => {
     event.stopPropagation();
@@ -150,7 +147,7 @@ const Result = memo(function Result(props: ResultProps) {
       {item === null && <span className="col-start-2 col-span-4 text-ink-2">{text.goneRow}</span>}
       {item && (
         <>
-          <FileIcon name={item.name} isFolder={item.is_folder} />
+          <FileIcon item={item} isStill={isStill} />
           <div className="min-w-0">
             <div className="truncate font-name leading-4.5">
               <Marked name={item.name} marks={item.marks} />

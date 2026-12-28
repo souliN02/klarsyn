@@ -12,14 +12,19 @@ real-files = []
 
 [dependencies]
 klarsyn-protocol = { path = "../protocol" }
+serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 tokio = { version = "1.55", features = ["net"] }
 windows = { version = "0.101", features = [
+    "Win32_Globalization",
+    "Win32_Graphics_Gdi",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_Diagnostics_Debug",
     "Win32_System_Pipes",
     "Win32_System_Registry",
     "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
@@ -27,6 +32,7 @@ windows-service = "0.8"
 
 [dev-dependencies]
 tokio = { version = "1.55", features = ["macros", "rt"] }
+ts-rs = "12"
 
 [lints]
 workspace = true

@@ -1,11 +1,15 @@
 //! What the user has chosen, kept in one small file.
 
 use std::{
+    collections::BTreeMap,
     fs, io,
     path::{Path, PathBuf},
 };
 
+use klarsyn_winfs::{explorer_shows_hidden_files, usual_folders};
 use serde::{Deserialize, Serialize};
+
+use crate::list::Sorting;
 
 const VERSION: u32 = 1;
 
@@ -20,16 +24,36 @@ pub enum Language {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+// A setting that isn't in the file yet gets its usual value
+#[serde(default)]
 pub struct Settings {
     pub version: u32,
     pub language: Language,
+    /// The folder that was open last.
+    pub folder: String,
+    /// The folders in the sidebar.
+    pub pinned: Vec<String>,
+    pub folders_first: bool,
+    pub hidden_files: bool,
+    /// The folders that somebody has sorted in another way than by name.
+    pub sorted: BTreeMap<String, Sorting>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
+        let usual = usual_folders();
+        let [desktop, documents, _] = &usual;
+        let first = documents.as_ref().or(desktop.as_ref());
+        let first = first.map_or(Path::new(r"C:\"), |folder| folder);
+        let pinned = usual.iter().flatten();
         Self {
             version: VERSION,
             language: Language::default(),
+            folder: first.display().to_string(),
+            pinned: pinned.map(|folder| folder.display().to_string()).collect(),
+            folders_first: true,
+            hidden_files: explorer_shows_hidden_files(),
+            sorted: BTreeMap::new(),
         }
     }
 }
@@ -99,6 +123,12 @@ mod tests {
         assert_eq!(load(&folder), loaded(&Settings::default(), false));
         let kept = fs::read_to_string(folder.join("settings.broken.json")).unwrap();
         assert_eq!(kept, "{\"version\":1,");
+
+        // From before folders could be opened. Nothing of it may get lost
+        let old = r#"{ "version": 1, "language": "da" }"#;
+        fs::write(folder.join("settings.json"), old).unwrap();
+        assert_eq!(load(&folder), loaded(&danish, false));
+        assert!(!danish.pinned.is_empty() && danish.folders_first);
         fs::remove_dir_all(&folder).unwrap();
     }
 }

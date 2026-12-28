@@ -1,11 +1,12 @@
 import { expect, test, vi } from "vitest";
 import { speak } from "../../lib/language";
+import { PAGE } from "../../lib/pages";
 import type { Found } from "../../lib/rust/Found";
 import type { Item } from "../../lib/rust/Item";
 import type { State } from "../../lib/rust/State";
 import { HEADING, layout, MOST_ROWS, ROW } from "./layout";
 import { Meter } from "./meter";
-import { PAGE, Search } from "./search";
+import { Search } from "./search";
 
 const item = (name: string): Item => ({
   path: `C:\\${name}`,
@@ -23,6 +24,8 @@ const found = (query: string, total: number, state: State = "up_to_date", added 
   state,
   rows: Array.from({ length: Math.min(total, PAGE + added) }, (_, row) => item(`${query} ${row}`)),
   last: [],
+  walked: null,
+  problem: null,
 });
 
 const status = { names: 5, state: "up_to_date" as State };
@@ -104,26 +107,52 @@ test("a file that is made after the search is found when there was nothing befor
   expect(search.view.list?.found.total).toBe(1); // a list with rows doesn't jump around
 });
 
-test("without the service there are no rows that look like an answer", async () => {
+test("without the service only the folder is searched, and that is said", async () => {
   let runs = true;
-  const answer = <T>(value: T) => (runs ? Promise.resolve(value) : Promise.reject("not_running"));
+  let names = 10;
   const search = new Search({
-    search: (_id, query) => answer(found(query, 2)),
+    search: async (_id, query) => {
+      if (runs) return found(query, 2);
+      const state = names < 30 ? { building: 0 } : "up_to_date";
+      const walked = { names, closed: 0 };
+      return { ...found(query, 1, state), walked, problem: "not_running" };
+    },
     rows: async () => null,
-    status: () => answer(status),
+    status: () => (runs ? Promise.resolve(status) : Promise.reject("not_running")),
   });
-  await search.type("a");
+  await search.type("a", { folder: "C:\\School", everywhere: true });
   await search.check();
+  expect(search.view.list?.folder).toBeNull();
   runs = false;
   await search.check();
   expect(search.view).toMatchObject({ problem: "not_running", status: null });
-  expect(search.view.list?.query).toBe("a"); // still the right answer to what is typed
+  expect(search.view.list?.found.total).toBe(2); // still the right answer to what is typed
   await search.type("ab");
-  expect(search.view.list).toBeNull();
-  // It comes back by itself
+  const inFolder = {
+    query: "ab",
+    folder: "C:\\School",
+    found: { total: 1, walked: { names: 10 } },
+  };
+  expect(search.view).toMatchObject({ problem: "not_running", list: inFolder });
+  // The folder isn't read to the end yet
+  names = 30;
+  await search.check();
+  expect(search.view.list?.found.walked?.names).toBe(30);
+  // It searches everywhere again as soon as it can
   runs = true;
   await search.check();
-  expect(search.view).toMatchObject({ problem: null, status, list: { query: "ab" } });
+  const everywhere = { query: "ab", folder: null, found: { total: 2 } };
+  expect(search.view).toMatchObject({ problem: null, status, list: everywhere });
+});
+
+test("somebody can choose to search only the folder", async () => {
+  const ask = vi.fn(async (_id: number, query: string) => found(query, 1));
+  const search = new Search({ search: ask, rows: async () => null, status: async () => status });
+  await search.type("a", { folder: "C:\\School", everywhere: false });
+  expect(ask).toHaveBeenLastCalledWith(expect.any(Number), "a", "C:\\School", false);
+  expect(search.view.list?.folder).toBe("C:\\School");
+  await search.type("ab");
+  expect(ask).toHaveBeenLastCalledWith(expect.any(Number), "ab", "C:\\School", false);
 });
 
 test("rows further down come page by page, and only the ones that are needed", async () => {

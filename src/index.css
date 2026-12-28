@@ -107,6 +107,17 @@
   mask-image: linear-gradient(to bottom, transparent 0 6px, rgb(0 0 0 / 0.7) 16px 44px, #000 54px);
 }
 
+/* The same above the names of the columns. Behind those there are no rows, so they can be read */
+@utility folder-scroll {
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0 6px,
+    rgb(0 0 0 / 0.7) 16px 40px,
+    transparent 50px 72px,
+    #000 80px
+  );
+}
+
 /* In a layer, so a component can still choose something else */
 @layer base {
   html,
