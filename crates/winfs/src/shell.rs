@@ -1,5 +1,5 @@
-//! What Windows' own shell does for us: opening files, showing them in Explorer, and the names it
-//! shows for its own folders. All of these can take a while, so never call them on the main thread.
+//! What Windows' own shell does for us: opening files, following shortcuts, and the names it shows
+//! for its own folders. All of these can take a while, so never call them on the main thread.
 
 use std::{
     ffi::OsStr,
@@ -10,27 +10,31 @@ use std::{
 
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, ERROR_CANCELLED, HANDLE},
+        Foundation::{CloseHandle, ERROR_CANCELLED, HANDLE, MAX_PATH},
         Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES,
         System::{
             Com::{
                 CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
-                CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+                CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile,
+                STGM_READ,
             },
             Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject},
         },
         UI::{
             Shell::{
-                IKnownFolderManager, ILFree, KF_FLAG_DEFAULT, KnownFolderManager,
-                SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+                FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, IKnownFolderManager,
+                IShellLinkW, KF_FLAG_DEFAULT, KnownFolderManager, SEE_MASK_FLAG_NO_UI,
+                SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, SHELLFLAGSTATE,
                 SHFILEINFOW, SHGFI_DISPLAYNAME, SHGetFileInfoW, SHGetKnownFolderPath,
-                SHOpenFolderAndSelectItems, SHParseDisplayName, ShellExecuteExW,
+                SHGetSettings, SSF_SHOWALLOBJECTS, ShellExecuteExW, ShellLink,
             },
             WindowsAndMessaging::{SHOW_WINDOW_CMD, SW_HIDE, SW_SHOWNORMAL},
         },
     },
-    core::{HSTRING, PCWSTR},
+    core::{GUID, HSTRING, Interface, PCWSTR},
 };
+
+use crate::folder::exactly;
 
 /// The longest path that every program understands.
 const LONGEST: usize = 259;
@@ -45,9 +49,13 @@ pub enum OpenError {
     Windows(#[from] io::Error),
 }
 
-/// Opens a file with the program that Windows has for it, or a folder in Explorer.
-pub fn open(path: &Path) -> Result<(), OpenError> {
+/// Opens a file with the program that Windows has for it. A shortcut to a folder isn't opened, or
+/// Explorer would show it. It gives back that folder instead.
+pub fn open(path: &Path) -> Result<Option<PathBuf>, OpenError> {
     check(path)?;
+    if let Some(folder) = folder_behind(path) {
+        return Ok(Some(folder));
+    }
     // Programs expect to start in the folder of the file, as they do from Explorer
     let folder = path.parent().unwrap_or(path);
     let show = if cfg!(test) { SW_HIDE } else { SW_SHOWNORMAL };
@@ -58,26 +66,42 @@ pub fn open(path: &Path) -> Result<(), OpenError> {
         let _ = unsafe { CloseHandle(process) };
         Ok(())
     });
-    unless_cancelled(opened).map_err(|error| match path.as_os_str().len() {
+    let opened = unless_cancelled(opened).map_err(|error| match path.as_os_str().len() {
         0..=LONGEST => error.into(),
         _ => OpenError::TooLong,
-    })
+    });
+    opened.map(|()| None)
 }
 
-/// Opens the folder that this file or folder is in, and selects it there.
-pub fn show_in_folder(path: &Path) -> Result<(), OpenError> {
-    check(path)?;
-    on_shell_thread(|| {
-        let mut item = std::ptr::null_mut();
-        // SAFETY: the path ends with a zero, and Windows' own list for it is given back at the end.
+/// The folder that a shortcut leads to, or nothing for everything else.
+fn folder_behind(path: &Path) -> Option<PathBuf> {
+    if !path.extension()?.eq_ignore_ascii_case("lnk") {
+        return None;
+    }
+    let target = on_shell_thread(|| {
+        let mut target = [0; MAX_PATH as usize];
+        // SAFETY: the path ends with a zero, and the call gets the size of `target` with it.
         unsafe {
-            SHParseDisplayName(&HSTRING::from(path), None, &mut item, 0, None)?;
-            let shown = SHOpenFolderAndSelectItems(item, None, 0);
-            ILFree(Some(item));
-            shown
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+            let file: IPersistFile = link.cast()?;
+            file.Load(&HSTRING::from(path), STGM_READ)?;
+            link.GetPath(&mut target, std::ptr::null_mut(), 0)?;
         }
-    })?;
-    Ok(())
+        Ok(PathBuf::from(text(&target)))
+    });
+    target.ok().filter(|target| target.is_dir())
+}
+
+/// Opens a place that only Explorer can show, such as `shell:RecycleBinFolder` or `\\server\share`.
+pub fn open_in_explorer(place: &str) -> io::Result<()> {
+    let place = format!("\"{}\"", place.replace('"', ""));
+    on_shell_thread(|| {
+        let explorer = OsStr::new("explorer.exe");
+        let process = execute(explorer, None, &place, Path::new(""), SW_SHOWNORMAL)?;
+        // SAFETY: the handle was made just now and isn't used after this.
+        let _ = unsafe { CloseHandle(process) };
+        Ok(())
+    })
 }
 
 /// Runs one of our own programs without a window, after Windows has asked for admin rights.
@@ -127,11 +151,6 @@ fn check(path: &Path) -> Result<(), OpenError> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Err(OpenError::Gone),
         other => Ok(other.map(|_| ())?),
     }
-}
-
-/// The form of a path that Windows takes as it is, for long paths and names such as `nul`.
-fn exactly(path: &Path) -> PathBuf {
-    PathBuf::from(format!(r"\\?\{}", path.display()))
 }
 
 fn execute(
@@ -191,14 +210,8 @@ pub fn shown_folders() -> io::Result<Vec<ShownFolder>> {
         let mut folders: Vec<ShownFolder> = Vec::new();
         for id in ids {
             // Many of these are no real folders, or aren't on this computer
-            // SAFETY: Windows made the text, and it is given back right after it was copied.
-            let path = unsafe {
-                let Ok(path) = SHGetKnownFolderPath(&id, KF_FLAG_DEFAULT, None) else {
-                    continue;
-                };
-                let copy = PathBuf::from(String::from_utf16_lossy(path.as_wide()));
-                CoTaskMemFree(Some(path.0.cast()));
-                copy
+            let Some(path) = known_folder(&id) else {
+                continue;
             };
             let (Some(name), Some(real)) = (shown_name(&path), path.file_name()) else {
                 continue;
@@ -213,7 +226,37 @@ pub fn shown_folders() -> io::Result<Vec<ShownFolder>> {
     })
 }
 
-fn shown_name(path: &Path) -> Option<String> {
+fn known_folder(id: &GUID) -> Option<PathBuf> {
+    // SAFETY: Windows made the text, and it is given back right after it was copied.
+    unsafe {
+        let path = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
+        let copy = PathBuf::from(String::from_utf16_lossy(path.as_wide()));
+        CoTaskMemFree(Some(path.0.cast()));
+        Some(copy)
+    }
+}
+
+/// Where this user has Desktop, Documents and Downloads, in this order.
+pub fn usual_folders() -> [Option<PathBuf>; 3] {
+    [&FOLDERID_Desktop, &FOLDERID_Documents, &FOLDERID_Downloads].map(known_folder)
+}
+
+/// Whether Explorer shows hidden files.
+pub fn explorer_shows_hidden_files() -> bool {
+    let mut settings = SHELLFLAGSTATE::default();
+    // SAFETY: `settings` is ours to fill in.
+    unsafe { SHGetSettings(&mut settings, SSF_SHOWALLOBJECTS.0) };
+    settings._bitfield & 1 != 0
+}
+
+/// Everything before the first zero.
+fn text(units: &[u16]) -> String {
+    let end = units.iter().position(|unit| *unit == 0);
+    String::from_utf16_lossy(&units[..end.unwrap_or(units.len())])
+}
+
+/// What Windows calls a file, a folder or a drive on the screen. Only for a shell thread.
+pub(crate) fn shown_name(path: &Path) -> Option<String> {
     let mut info = SHFILEINFOW::default();
     let size = size_of::<SHFILEINFOW>() as u32;
     let none = FILE_FLAGS_AND_ATTRIBUTES::default();
@@ -228,12 +271,12 @@ fn shown_name(path: &Path) -> Option<String> {
         )
     };
     let name = info.szDisplayName;
-    let name = String::from_utf16_lossy(name.split(|unit| *unit == 0).next()?);
+    let name = text(&name);
     (found != 0 && !name.is_empty()).then_some(name)
 }
 
 /// The shell needs a thread that was set up for it, and that nobody else has set up differently.
-fn on_shell_thread<T: Send>(
+pub(crate) fn on_shell_thread<T: Send>(
     work: impl FnOnce() -> windows::core::Result<T> + Send,
 ) -> io::Result<T> {
     let done = thread::scope(|scope| {
@@ -256,15 +299,7 @@ fn on_shell_thread<T: Send>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// An empty folder in the only place where tests may write.
-    fn sandbox(name: &str) -> PathBuf {
-        let path = std::env::temp_dir().join("klarsyn-sandbox").join(name);
-        let long = PathBuf::from(format!(r"\\?\{}", path.display()));
-        let _ = fs::remove_dir_all(&long);
-        fs::create_dir_all(&long).unwrap();
-        path
-    }
+    use crate::sandbox;
 
     fn program(path: &Path) {
         fs::create_dir_all(exactly(path.parent().unwrap())).unwrap();
@@ -283,7 +318,7 @@ mod tests {
         ] {
             let path = folder.join(name.replace('"', "'") + ".exe");
             program(&path);
-            open(&path).unwrap();
+            assert_eq!(open(&path).unwrap(), None);
         }
         // It depends on the program whether these can be opened. If not, there must be a reason
         let deep = folder
@@ -301,7 +336,6 @@ mod tests {
     fn only_what_is_there_is_opened() {
         let gone = sandbox("gone").join("gone.txt");
         assert!(matches!(open(&gone), Err(OpenError::Gone)));
-        assert!(matches!(show_in_folder(&gone), Err(OpenError::Gone)));
         for other in [
             "",
             "hostname.exe",
@@ -311,6 +345,52 @@ mod tests {
         ] {
             assert!(open(Path::new(other)).is_err(), "{other}");
         }
+    }
+
+    #[test]
+    fn a_shortcut_to_a_folder_gives_back_that_folder() {
+        let folder = sandbox("shortcuts");
+        let target = folder.join("Økonomi");
+        fs::create_dir(&target).unwrap();
+        program(&folder.join("program.exe"));
+        let shortcut = |name: &str, to: &Path| {
+            let path = folder.join(name);
+            on_shell_thread(|| {
+                // SAFETY: both paths end with a zero.
+                unsafe {
+                    let link: IShellLinkW =
+                        CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+                    link.SetPath(&HSTRING::from(to))?;
+                    link.cast::<IPersistFile>()?
+                        .Save(&HSTRING::from(&*path), true)
+                }
+            })
+            .unwrap();
+            path
+        };
+        let to_folder = shortcut("folder.lnk", &target);
+        // Windows gives back the full path, also when the way to the sandbox has a short name in it
+        let behind = open(&to_folder).unwrap().unwrap();
+        assert_eq!(
+            behind.canonicalize().unwrap(),
+            target.canonicalize().unwrap()
+        );
+        let to_program = shortcut("program.LNK", &folder.join("program.exe"));
+        assert_eq!(open(&to_program).unwrap(), None);
+        // Not a shortcut, whatever it is called
+        fs::write(folder.join("broken.lnk"), "hello").unwrap();
+        assert_eq!(folder_behind(&folder.join("broken.lnk")), None);
+        assert_eq!(folder_behind(&target), None);
+        // The folder is gone, and Windows would ask what to do with the shortcut
+        fs::remove_dir(&target).unwrap();
+        assert_eq!(folder_behind(&to_folder), None);
+    }
+
+    #[test]
+    fn the_usual_folders_are_there() {
+        let folders = usual_folders();
+        assert!(folders.iter().flatten().all(|folder| folder.is_absolute()));
+        assert!(folders[0].as_ref().is_some_and(|desktop| desktop.is_dir()));
     }
 
     #[test]

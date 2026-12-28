@@ -1599,6 +1599,7 @@ dependencies = [
  "klarsyn-core",
  "klarsyn-protocol",
  "klarsyn-winfs",
+ "rayon",
  "serde",
  "serde_json",
  "tauri",
@@ -1651,8 +1652,10 @@ name = "klarsyn-winfs"
 version = "0.1.0"
 dependencies = [
  "klarsyn-protocol",
+ "serde",
  "thiserror 2.0.24",
  "tokio",
+ "ts-rs",
  "windows 0.101.0",
  "windows-service",
 ]

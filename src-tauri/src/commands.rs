@@ -1,9 +1,14 @@
 //! Everything the window can ask for. None of these run on the main thread.
 
-use std::path::{Path, PathBuf};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 
 use klarsyn_core::Query;
-use klarsyn_protocol::{Answer, Question, Row, State as IndexState, Status};
+use klarsyn_protocol::{
+    Answer, LONGEST_QUERY, Question, Results, Row, State as IndexState, Status,
+};
 use klarsyn_winfs::OpenError;
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State, async_runtime::spawn_blocking};
@@ -13,6 +18,7 @@ use crate::{
     client::{Client, Problem},
     folders::{Fitting, Folders},
     settings::{self, Loaded, Settings},
+    walk::{Walked, Walks},
 };
 
 /// How many rows come with a search. The others follow while somebody scrolls.
@@ -49,14 +55,20 @@ pub struct Found {
     pub rows: Vec<Option<Item>>,
     /// The very last rows, which the app has found itself as well.
     pub last: Vec<Item>,
+    /// How much of the folder was seen, when the app went through it without the service.
+    pub walked: Option<Walked>,
+    /// Why the service didn't answer.
+    pub problem: Option<Problem>,
 }
 
-/// Why a file wasn't opened.
-#[derive(Debug, Serialize)]
+/// Why a file or folder wasn't opened.
+#[derive(Debug, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "snake_case")]
 pub enum NotOpened {
     Gone,
+    /// This user may not look into the folder.
+    Closed,
     TooLong,
     /// What Windows says about it, in the language of Windows.
     Refused(String),
@@ -72,6 +84,16 @@ impl From<OpenError> for NotOpened {
     }
 }
 
+impl From<io::Error> for NotOpened {
+    fn from(error: io::Error) -> Self {
+        match error.kind() {
+            io::ErrorKind::NotFound => Self::Gone,
+            io::ErrorKind::PermissionDenied => Self::Closed,
+            _ => Self::Refused(error.to_string()),
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn status(client: State<'_, Client>) -> Result<Status, Problem> {
     match client.ask(0, Question::Status).await? {
@@ -80,19 +102,48 @@ pub async fn status(client: State<'_, Client>) -> Result<Status, Problem> {
     }
 }
 
-/// Finds names. `id` goes up with every search, and nothing comes back when a newer one was sent.
+/// Finds names, everywhere or only in this folder and under it. `id` goes up with every search, and
+/// nothing comes back when a newer one was sent. Without the service only the folder is searched.
 #[tauri::command]
 pub async fn search(
     id: u64,
     query: String,
+    folder: PathBuf,
+    everywhere: bool,
+    app: AppHandle,
     client: State<'_, Client>,
     folders: State<'_, OnceCell<Folders>>,
-) -> Result<Option<Found>, Problem> {
-    let parsed = Query::parse(&query);
-    let limit = FIRST_ROWS;
-    let answer = client.ask(id, Question::Search { query, limit }).await?;
-    let Answer::Results(results) = answer else {
-        return Ok(None);
+) -> Result<Option<Found>, ()> {
+    let nothing_typed = Query::parse(&query).is_empty();
+    let inside = spawn_blocking(move || real_folder(&folder)).await;
+    let inside = inside.map_err(|_| ())?;
+    let in_folder = format!("in:\"{}\" {query}", inside.display());
+    let answer = if everywhere || nothing_typed {
+        ask(&client, id, &query, None).await
+    } else {
+        ask(&client, id, &in_folder, Some(&inside)).await
+    };
+    let (results, walked, problem) = match answer {
+        Ok(Some(results)) => {
+            app.state::<Walks>().forget();
+            (results, None, None)
+        }
+        Ok(None) => return Ok(None),
+        Err(problem) => {
+            let asked = Query::parse(&in_folder);
+            let app = app.clone();
+            let walk = move || {
+                let walks = app.state::<Walks>();
+                walks.search(id, &inside, &asked, FIRST_ROWS)
+            };
+            let (results, walked) = spawn_blocking(walk).await.map_err(|_| ())?;
+            (results, Some(walked), problem)
+        }
+    };
+    // The app adds only what is in the same place as the rest
+    let parsed = match everywhere && walked.is_none() {
+        true => Query::parse(&query),
+        false => Query::parse(&in_folder),
     };
     let folders = folders.get();
     let Fitting { first, last } = folders.map_or_else(Fitting::default, |all| all.find(&parsed));
@@ -106,7 +157,49 @@ pub async fn search(
         state: results.state,
         rows: rows.map(|row| row.map(to_item)).collect(),
         last: last.into_iter().map(to_item).collect(),
+        walked,
+        problem,
     }))
+}
+
+/// Asks the service. Fails when it can't know the answer, with the problem if there is one.
+async fn ask(
+    client: &Client,
+    id: u64,
+    query: &str,
+    folder: Option<&Path>,
+) -> Result<Option<Results>, Option<Problem>> {
+    if query.chars().count() > LONGEST_QUERY {
+        return Err(None);
+    }
+    let search = |query: String, limit| Question::Search { query, limit };
+    let answer = client.ask(id, search(query.to_owned(), FIRST_ROWS));
+    let Answer::Results(results) = answer.await.map_err(Some)? else {
+        return Ok(None);
+    };
+    // Before anybody hears that a folder doesn't have it, the service must know that drive at all
+    let drive = folder.and_then(|folder| folder.components().next());
+    if let Some(drive) = drive.filter(|_| results.total == 0) {
+        let everything = format!("in:\"{}\\\"", drive.as_os_str().display());
+        let answer = client.ask(id, search(everything, 0)).await.map_err(Some)?;
+        let is_empty = |known: &Results| known.total == 0 && known.state == IndexState::UpToDate;
+        if matches!(&answer, Answer::Results(known) if is_empty(known)) {
+            return Err(None);
+        }
+    }
+    Ok(Some(results))
+}
+
+/// Where the files in this folder really are. The service has them there, and not behind a link.
+fn real_folder(folder: &Path) -> PathBuf {
+    let Ok(real) = folder.canonicalize() else {
+        return folder.to_owned();
+    };
+    let real = real.display().to_string();
+    match real.strip_prefix(r"\\?\UNC\") {
+        Some(network) => PathBuf::from(format!(r"\\{network}")),
+        None => PathBuf::from(real.trim_start_matches(r"\\?\")),
+    }
 }
 
 /// More rows of the search with this number. `start` doesn't count the rows that the app has added.
@@ -119,14 +212,19 @@ pub async fn rows(
     count: usize,
     client: State<'_, Client>,
     folders: State<'_, OnceCell<Folders>>,
+    walks: State<'_, Walks>,
 ) -> Result<Option<Vec<Option<Item>>>, Problem> {
     let question = Question::Rows {
         search,
         start,
         count,
     };
-    let Answer::Rows { rows } = client.ask(0, question).await? else {
-        return Ok(None);
+    let rows = match walks.rows(search, start, count) {
+        Some(rows) => rows,
+        None => match client.ask(0, question).await? {
+            Answer::Rows { rows } => rows,
+            _ => return Ok(None),
+        },
     };
     let (query, folders) = (Query::parse(&query), folders.get());
     let to_item = |row| item(row, &query, folders);
@@ -151,29 +249,10 @@ fn item(row: Row, query: &Query, folders: Option<&Folders>) -> Item {
     }
 }
 
-/// Windows can take a moment for this, so it is done once, when the app starts.
-pub async fn load_folders(app: AppHandle) {
-    let folders = spawn_blocking(|| klarsyn_winfs::shown_folders().map(Folders::new));
-    // Without them every file is still found by its real name
-    if let Ok(Ok(folders)) = folders.await {
-        let _ = app.state::<OnceCell<Folders>>().set(folders);
-    }
-}
-
+/// Opens a file. For a shortcut to a folder, that folder comes back for the window to show.
 #[tauri::command]
-pub async fn open(path: PathBuf) -> Result<(), NotOpened> {
-    in_the_background(move || klarsyn_winfs::open(&path)).await
-}
-
-#[tauri::command]
-pub async fn show_in_folder(path: PathBuf) -> Result<(), NotOpened> {
-    in_the_background(move || klarsyn_winfs::show_in_folder(&path)).await
-}
-
-async fn in_the_background(
-    work: impl FnOnce() -> Result<(), OpenError> + Send + 'static,
-) -> Result<(), NotOpened> {
-    let done = spawn_blocking(work).await;
+pub async fn open(path: PathBuf) -> Result<Option<PathBuf>, NotOpened> {
+    let done = spawn_blocking(move || klarsyn_winfs::open(&path)).await;
     Ok(done.map_err(|error| NotOpened::Refused(error.to_string()))??)
 }
 
@@ -208,6 +287,10 @@ pub async fn save_settings(app: AppHandle, settings: Settings) -> Result<(), Str
 }
 
 fn settings_folder(app: &AppHandle) -> Result<PathBuf, String> {
+    // The installed app is in daily use, and trying things out may not change its settings
+    if !cfg!(feature = "real-files") {
+        return Ok(std::env::temp_dir().join(r"klarsyn-sandbox\Klarsyn"));
+    }
     let folder = app.path().data_dir().map_err(|error| error.to_string())?;
     Ok(folder.join("Klarsyn"))
 }

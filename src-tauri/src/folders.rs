@@ -5,7 +5,11 @@ use std::{fs, path::Path, time::UNIX_EPOCH};
 
 use klarsyn_core::{Details, Index, Query, ROOT};
 use klarsyn_protocol::Row;
-use klarsyn_winfs::ShownFolder;
+use klarsyn_winfs::{ShownFolder, shown_folders};
+use tauri::async_runtime::spawn_blocking;
+use tokio::sync::OnceCell;
+
+use crate::list::ShownNames;
 
 pub struct Folders(Vec<Folder>);
 
@@ -19,13 +23,14 @@ struct Folder {
     real: Index,
 }
 
-fn drive_with(path: &Path, name: &str) -> Index {
+/// A drive that has nothing on it but the way to this folder.
+pub fn drive_with(path: &Path) -> Index {
     let folder = Details {
         attributes: 0x10, // FILE_ATTRIBUTE_DIRECTORY
         ..Details::default()
     };
-    let path = path.with_file_name(name).display().to_string();
-    let mut names = path.split('\\');
+    let path = path.display().to_string();
+    let mut names = path.trim_end_matches('\\').split('\\');
     let mut index = Index::new(names.next().unwrap_or_default());
     let mut parent = ROOT;
     for (depth, name) in names.enumerate() {
@@ -39,12 +44,11 @@ fn drive_with(path: &Path, name: &str) -> Index {
 
 impl Folder {
     fn new(ShownFolder { path, name }: ShownFolder) -> Self {
-        let real = path.file_name().unwrap_or_default().to_string_lossy();
         let modified = fs::metadata(&path).and_then(|data| data.modified()).ok();
         let age = modified.and_then(|when| when.duration_since(UNIX_EPOCH).ok());
         Self {
-            shown: drive_with(&path, &name),
-            real: drive_with(&path, &real),
+            shown: drive_with(&path.with_file_name(&name)),
+            real: drive_with(&path),
             row: Row {
                 path: path.display().to_string(),
                 is_folder: true,
@@ -73,6 +77,16 @@ pub struct Fitting {
 }
 
 impl Folders {
+    /// Windows can take a moment for this, so it is done once, when the app starts. Without them
+    /// every file is still found by its real name.
+    pub async fn load(folders: &OnceCell<Self>) -> &Self {
+        let load = || async {
+            let folders = spawn_blocking(shown_folders).await;
+            Self::new(folders.map(Result::unwrap_or_default).unwrap_or_default())
+        };
+        folders.get_or_init(load).await
+    }
+
     pub fn new(folders: Vec<ShownFolder>) -> Self {
         Self(folders.into_iter().map(Folder::new).collect())
     }
@@ -82,6 +96,17 @@ impl Folders {
         let mut all = self.0.iter();
         let folder = all.find(|folder| folder.row.path.eq_ignore_ascii_case(path));
         folder.map(|folder| &*folder.name)
+    }
+
+    /// The folders in this one that have another name on the screen.
+    pub fn shown_in(&self, folder: &Path) -> ShownNames {
+        let folder = folder.display().to_string();
+        let names = self.0.iter().filter_map(|inner| {
+            let (above, name) = inner.row.path.rsplit_once('\\')?;
+            let is_here = above.eq_ignore_ascii_case(folder.trim_end_matches('\\'));
+            is_here.then(|| (name.to_owned(), inner.name.clone()))
+        });
+        names.collect()
     }
 
     /// The ones that also fit by their real name are left out, because the service finds those.
@@ -148,5 +173,8 @@ mod tests {
         let documents = folders.shown_name(r"c:\users\ME\documents");
         assert_eq!(documents, Some("Dokumenter"));
         assert_eq!(folders.shown_name(r"C:\Users\me"), None);
+        let mine = folders.shown_in(Path::new(r"c:\users\ME"));
+        assert_eq!((mine.len(), &*mine["Documents"]), (2, "Dokumenter"));
+        assert!(folders.shown_in(Path::new(r"C:\")).is_empty());
     }
 }

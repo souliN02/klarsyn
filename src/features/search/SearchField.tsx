@@ -1,6 +1,7 @@
-import { MagnifyingGlassIcon, XIcon } from "@phosphor-icons/react";
+import { MagnifyingGlassIcon, QuestionIcon, XIcon } from "@phosphor-icons/react";
 import { type KeyboardEvent, type Ref, useImperativeHandle, useRef } from "react";
 import { useLanguage } from "../../lib/language";
+import { Help } from "./Help";
 
 /** The service refuses anything longer. */
 const LONGEST = 512;
@@ -11,21 +12,25 @@ type SearchFieldProps = {
   typed: string;
   /** The row that the arrow keys have reached, for programs that read the screen aloud. */
   selectedRow: string | undefined;
+  everywhere: boolean;
+  /** Nothing while the service doesn't run, because then only the folder can be searched. */
+  onEverywhere: ((everywhere: boolean) => void) | undefined;
   onType: (typed: string, time: number) => void;
   onKeyDown: (event: KeyboardEvent) => void;
 };
 
-export function SearchField({ focus, typed, selectedRow, onType, onKeyDown }: SearchFieldProps) {
+export function SearchField(props: SearchFieldProps) {
+  const { focus, typed, selectedRow, everywhere, onEverywhere, onType, onKeyDown } = props;
   const { text } = useLanguage();
   const field = useRef<HTMLInputElement>(null);
   useImperativeHandle(focus, () => () => field.current?.select());
 
   return (
-    <search className="glass relative mr-6 flex h-9 max-w-160 min-w-0 flex-1 items-center rounded-control has-[input:focus]:border-ink-2/50">
-      <MagnifyingGlassIcon size={18} className="pointer-events-none absolute left-3" aria-hidden />
+    <search className="glass mr-6 flex h-9 w-110 min-w-60 shrink items-center rounded-control pr-1.5 pl-3 has-[input:focus]:border-ink-2/50">
+      <MagnifyingGlassIcon size={18} className="pointer-events-none shrink-0" aria-hidden />
       <input
         ref={field}
-        // biome-ignore lint/a11y/noAutofocus: searching is all that this window is for
+        // biome-ignore lint/a11y/noAutofocus: most of the time somebody opens the window to find a file
         autoFocus
         role="combobox"
         aria-label={text.search}
@@ -40,9 +45,9 @@ export function SearchField({ focus, typed, selectedRow, onType, onKeyDown }: Se
         spellCheck={false}
         onChange={(event) => onType(event.target.value, event.nativeEvent.timeStamp)}
         onKeyDown={onKeyDown}
-        className="size-full rounded-control bg-transparent pr-10 pl-10 outline-none select-text placeholder:text-ink"
+        className="h-full min-w-0 flex-1 truncate bg-transparent px-2.5 outline-none select-text placeholder:text-ink"
       />
-      {typed && (
+      {typed ? (
         <button
           type="button"
           aria-label={text.clear}
@@ -51,11 +56,40 @@ export function SearchField({ focus, typed, selectedRow, onType, onKeyDown }: Se
             onType("", event.timeStamp);
             field.current?.focus();
           }}
-          className="absolute right-1.5 grid size-6 place-items-center rounded-row hover:bg-row-hover"
+          className="grid size-6 shrink-0 place-items-center rounded-row hover:bg-row-hover"
         >
           <XIcon size={14} />
         </button>
+      ) : (
+        <button
+          type="button"
+          aria-label={text.howToSearch}
+          title={text.howToSearch}
+          popoverTarget="how-to-search"
+          className="grid size-6 shrink-0 place-items-center rounded-row hover:bg-row-hover"
+        >
+          <QuestionIcon size={16} />
+        </button>
       )}
+      <button
+        type="button"
+        title={everywhere ? text.searchHere : text.searchEverywhere}
+        disabled={!onEverywhere}
+        onClick={() => {
+          onEverywhere?.(!everywhere);
+          field.current?.focus();
+        }}
+        className="ml-1.5 shrink-0 rounded-row bg-row-on px-2.5 py-0.5 font-medium text-second"
+      >
+        {everywhere && onEverywhere ? text.everywhere : text.thisFolder}
+      </button>
+      <div
+        id="how-to-search"
+        popover="auto"
+        className="glass glass-over-content inset-auto m-0 mt-3 rounded-control p-2 text-ink opacity-0 transition-opacity duration-150 [position-area:bottom_span-left] open:opacity-100 motion-reduce:transition-none starting:open:opacity-0"
+      >
+        <Help />
+      </div>
     </search>
   );
 }

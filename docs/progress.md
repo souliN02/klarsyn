@@ -1,13 +1,13 @@
 # Progress
 
-**Now:** phase 2 is done and waits in pull request #3. Phase 3 is next, in a new session, after the merge.
+**Now:** phase 3 is done and waits in a pull request. Phase 4 is next, in a new session, after the merge.
 
 | Phase | State |
 |---|---|
 | 0 Project and two risk checks | Done |
 | 1 A name index you can trust | Done |
 | 2 The search window | Done |
-| 3 Browsing | |
+| 3 Browsing | Done |
 | 4 Tabs and two panes | |
 | 5 File actions and right-click | |
 | 6 Search inside files | |
@@ -24,6 +24,40 @@
 - **What needs the installed service** is tested by `scripts/test-installer.ps1`, only on GitHub's machine.
 - **GitHub runs the tests for free,** because the repo is public since 28 December 2026. When it was private, another project had used up the account's minutes.
 - **The virtual drive test** needs admin rights, so only CI runs it. It prints a seed. The environment variable `KLARSYN_SEED` makes the same random changes again.
+
+## Phase 3
+
+### Done when
+
+| Line | State |
+|---|---|
+| The folder and scrolling targets are met | Yes, in the finished app. A folder with 100,000 files is complete after 138 ms, and no frame was late, see `docs/benchmarks.md` |
+| The order matches Explorer's in a test folder with numbers, æ, ø, å and mixed capitals | Yes. A test in `winfs` compares every pair of 41 names with Explorer's own comparison |
+| A file made in Explorer shows up within half a second without moving the list | Yes, after about 0.3 s, and the first row on the screen stayed on the same pixel. The file was made by a script and not by Explorer |
+
+### What Bekir chose on 28 December 2026
+
+- Æ, Ø and Å go where Explorer puts them. His Windows region is English (Denmark), so `Århus` is under A.
+- The window opens with the last folder, and the cursor is in the search field.
+- Every folder remembers how it is sorted.
+- A button in the pane header pins the open folder.
+- The search examples are behind a small "?" in the search field.
+
+Bekir installed it over the phase 2 version on 29 December and finds that it looks good and feels fast.
+
+### What came out differently
+
+- **No `notify`.** While a folder is watched, nobody can rename the one above it. Explorer has that problem too. Klarsyn looks at the date of the folder instead.
+- **Ctrl+A** takes only the files that were there when it was pressed.
+- **See-through lists scroll slowly** in a browser, unless they are told not to. Only a measurement in the finished app showed it.
+- **Icons at the start.** Windows says that a file has no icon when several threads ask before the first one has its answer. A test with a new process shows it every time.
+- **Development builds** keep their settings in the sandbox, so they don't change those of the installed app.
+
+### For later phases
+
+- Live search results, and selecting several of them, come in phase 4, when results become an ordinary list. Win+Shift+E waits for phase 8.
+- Selecting with a frame drawn by the mouse isn't there, and Enter opens only the file with the cursor.
+- The app takes 42 MB without WebView2 while a folder with 100,000 files is open.
 
 ## Phase 2
 
@@ -46,7 +80,7 @@
 
 Bekir tried the installed app on 28 December. A new file on the desktop was there at once, Danish came without starting the window again, and the look fits the picture. He stopped the service in an admin terminal, and the button in the window started it again.
 
-**Still to see:** search after a restart of the laptop. The service is set to start with Windows, but nobody has restarted since it was installed. The first session after a restart can check it without admin rights: `Get-Service KlarsynSearch`.
+**After a restart** the installed service starts by itself. Checked on 28 December, after a full restart: it started 19 s after Windows did. When it was asked, about a minute after the start, it had 2,223,186 names, up to date, and it found a file that was made after the installation.
 
 ### What came out differently
 

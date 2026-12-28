@@ -4,6 +4,7 @@ import { type Speech, useLanguage } from "../../lib/language";
 import type { Problem } from "../../lib/rust/Problem";
 import type { State } from "../../lib/rust/State";
 import type { Status } from "../../lib/rust/Status";
+import type { Walked } from "../../lib/rust/Walked";
 
 /** One line that always says how complete the results are. */
 export function describe({ text, number }: Speech, names: number, state: State) {
@@ -29,6 +30,18 @@ export function Trouble({ problem, onStart }: { problem: Problem; onStart: () =>
         {isStopped ? text.startService : text.restartService}
       </button>
     </div>
+  );
+}
+
+/** How much of the folder was seen, when the app had to go through it itself. */
+export function WalkLine({ walked, isDone }: { walked: Walked; isDone: boolean }) {
+  const { text, number } = useLanguage();
+  const names = number(walked.names);
+  return (
+    <span>
+      {isDone ? text.walked(names) : text.walking(names)}
+      {walked.closed > 0 && `. ${text.closedFolders(walked.closed, number(walked.closed))}`}
+    </span>
   );
 }
 
