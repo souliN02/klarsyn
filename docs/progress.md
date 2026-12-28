@@ -22,7 +22,7 @@
 - **The installed service and `npm run service:dev`** use the same pipe, so only one of them can run. Stop the installed one first, in an admin terminal: `& "C:\Program Files\Klarsyn\klarsyn-service.exe" stop`.
 - **The window in development** talks to whichever of the two is running. Its status line shows how fast typing is. `npm run tauri dev -- --release` has the speed of a finished build.
 - **What needs the installed service** is tested by `scripts/test-installer.ps1`, only on GitHub's machine.
-- **GitHub didn't start any runs** after 01:50 on 28 December 2026, because of the account's billing. Until that is solved, the trust test and the installer test can't run, and everything else runs with `npm run check`.
+- **GitHub starts no runs until about 1 January 2027,** because another project used up what the account includes. The trust test and the installer test need admin rights, so they have to wait. Run both workflows again, and merge pull request #3 only when they are green. Everything else runs with `npm run check`.
 - **The virtual drive test** needs admin rights, so only CI runs it. It prints a seed. The environment variable `KLARSYN_SEED` makes the same random changes again.
 
 ## Phase 2
