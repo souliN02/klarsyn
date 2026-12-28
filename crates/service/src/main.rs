@@ -38,14 +38,19 @@ use crate::{
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    let in_a_window = matches!(arguments[..], ["console"] | ["audit", _]);
+    if in_a_window {
+        let log = tracing_subscriber::fmt().with_ansi(false);
+        log.with_target(false).init();
+    }
     let result = match arguments[..] {
         ["install"] => setup::install(),
         ["uninstall"] => setup::uninstall(),
         ["start"] => setup::start(),
         ["stop"] => setup::stop(),
         ["run"] => setup::run(),
-        ["console"] => in_a_window(console),
-        ["audit", drive] => in_a_window(|| audit(&drive.to_uppercase())),
+        ["console"] => console(),
+        ["audit", drive] => audit(&drive.to_uppercase()),
         _ => {
             println!(
                 "Usage: klarsyn-service install | uninstall | start | stop | console | audit C:"
@@ -53,28 +58,19 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("{error}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-/// The admin window closes together with the program, so wait until everything has been read.
-fn in_a_window(work: impl FnOnce() -> Result<(), Error>) -> Result<(), Error> {
-    tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_target(false)
-        .init();
-    let result = work();
     if let Err(error) = &result {
         println!("{error}");
     }
-    println!("Press Enter to close.");
-    let _ = io::stdin().read_line(&mut String::new());
-    result
+    if in_a_window {
+        // The admin window closes together with the program, so wait until everything has been read
+        println!("Press Enter to close.");
+        let _ = io::stdin().read_line(&mut String::new());
+    }
+    if result.is_ok() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }
 
 /// Follows every internal drive and answers the app, until `until` comes back.
@@ -92,7 +88,11 @@ fn serve(rights: &'static str, until: impl FnOnce(&[Drive])) -> Result<(), Error
         drives: drives.clone(),
         profiles: Box::new(people::profiles),
     });
-    let runtime = tokio::runtime::Runtime::new()?;
+    // Two threads are plenty for passing on messages. The searches have their own
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
     let pipe = runtime.block_on(async { server.open() });
     let pipe = pipe.map_err(|error| match error.kind() {
         io::ErrorKind::PermissionDenied => Error::AlreadyRunning,
