@@ -184,6 +184,10 @@ impl Search {
                 }
             }
         }
+        // Until the next question the service keeps all that it has found. For one letter that is
+        // 26 MB, and nobody needs it any more
+        let query = String::new();
+        let _ = client.ask(id, Question::Search { query, limit: 0 }).await;
         reply
     }
 

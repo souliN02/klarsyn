@@ -105,7 +105,7 @@ fn answer(id: u64, question: Question, found: &mut (u64, Vec<Row>), known: &Know
             };
             let fits = |row: &&Row| {
                 let name = row.path.rsplit('\\').next().unwrap_or_default();
-                row.path.starts_with(folder) && name.contains(typed.trim())
+                !query.is_empty() && row.path.starts_with(folder) && name.contains(typed.trim())
             };
             let mut hits: Vec<Row> = rows.iter().filter(fits).cloned().collect();
             hits.sort_by_key(is_in_system);

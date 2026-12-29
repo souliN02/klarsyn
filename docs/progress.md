@@ -24,6 +24,7 @@
 - **What needs the installed service** is tested by `scripts/test-installer.ps1`, only on GitHub's machine.
 - **GitHub runs the tests for free,** because the repo is public since 28 December 2026. When it was private, another project had used up the account's minutes.
 - **Trying out a window beside the installed app.** Both use the same browser folder, and WebView2 refuses the second one when its settings are different, such as a debugging port. Give the test its own folder with the environment variable `WEBVIEW2_USER_DATA_FOLDER`.
+- **Trying and measuring the window** goes through WebView2's debugging port. The scripts for typing, scrolling, starting and keys are in `target/drive` on Bekir's laptop. They aren't in git, and `cargo clean` removes them.
 - **The virtual drive test** needs admin rights, so only CI runs it. It prints a seed. The environment variable `KLARSYN_SEED` makes the same random changes again.
 
 ## Phase 4

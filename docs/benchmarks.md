@@ -87,6 +87,8 @@ A search in one folder that finds nothing takes longer, because the app then ask
 
 The service reads the size of a file again when it has changed since it was shown last, which is why `e` takes so long. 13 of 19 searches found fewer than 100,000 names, and all of those were there within 240 ms.
 
+Memory: with 10,000 results for `e` in one pane and 69,065 for `index` in the other, the app takes 64 MB without WebView2, and 33 MB at the start. The service takes 241 MB for 2.23 million names, and 259 MB while the results for `e` are on the screen.
+
 A new, renamed or deleted file was in the results after 0.6 to 1.1 seconds, and in the folder beside them after 0.2 to 0.3 seconds.
 
 ## Starting
