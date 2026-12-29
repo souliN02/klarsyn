@@ -10,7 +10,8 @@ type SearchFieldProps = {
   /** Puts the cursor in the field and selects what is in it. */
   focus: Ref<() => void>;
   typed: string;
-  /** The row that the arrow keys have reached, for programs that read the screen aloud. */
+  /** The list with the results and the row that is selected in it, for programs that read aloud. */
+  list: string;
   selectedRow: string | undefined;
   everywhere: boolean;
   /** Nothing while the service doesn't run, because then only the folder can be searched. */
@@ -20,13 +21,13 @@ type SearchFieldProps = {
 };
 
 export function SearchField(props: SearchFieldProps) {
-  const { focus, typed, selectedRow, everywhere, onEverywhere, onType, onKeyDown } = props;
+  const { focus, typed, list, selectedRow, everywhere, onEverywhere, onType, onKeyDown } = props;
   const { text } = useLanguage();
   const field = useRef<HTMLInputElement>(null);
   useImperativeHandle(focus, () => () => field.current?.select());
 
   return (
-    <search className="glass mr-6 flex h-9 w-110 min-w-60 shrink items-center rounded-control pr-1.5 pl-3 has-[input:focus]:border-ink-2/50">
+    <search className="glass mr-6 flex h-9 max-w-110 shrink-0 grow-[1000] basis-60 items-center rounded-control pr-1.5 pl-3 has-[input:focus]:border-ink-2/50">
       <MagnifyingGlassIcon size={18} className="pointer-events-none shrink-0" aria-hidden />
       <input
         ref={field}
@@ -35,7 +36,7 @@ export function SearchField(props: SearchFieldProps) {
         role="combobox"
         aria-label={text.search}
         aria-expanded={selectedRow !== undefined}
-        aria-controls="results"
+        aria-controls={list}
         aria-activedescendant={selectedRow}
         aria-autocomplete="list"
         placeholder={text.search}

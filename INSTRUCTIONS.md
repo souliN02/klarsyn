@@ -333,12 +333,13 @@ Newest first within each step. Group 3 gets its own heading with the number of f
 
 ### While typing
 
-Search on every key press, with no built-in delay. Each query has a rising number. The service drops older queries, also halfway, and the window ignores answers to them. The answer holds the total and the first 200 rows. More rows are fetched while scrolling.
+Search on every key press, with no built-in delay. Each query has a rising number. The service drops older queries, also halfway, and the window ignores answers to them. The answer holds the total and the first 200 rows. The rest is fetched when nothing was typed for a quarter of a second, and after that the results are a list like any other (section 11).
 
-- **A list with rows stays as it was found.** The service keeps the order of everything it found, so nobody who scrolls misses a file or sees one twice while files change. A file that is gone by then leaves an empty row that says so.
-- **What isn't final is searched again every second:** an empty result, and everything that was found while the index wasn't complete.
+- **Results are live.** The search is done again every second, or less often when that would take more than a fiftieth of the time. New files come in, deleted ones go, and all others stay where they are.
+- **Nobody who is typing waits for that.** The app has two connections to the service: one for what is typed, and one for the lists on the screen.
+- **Sorting.** Results have the same columns as a folder. The third click on a column puts the best match first again, and so does typing. System folders stay below the rest.
+- **With more than 100,000 results** the window gets the best 10,000 and says so. They can't be sorted, because the largest of those isn't the largest of all. The count is always the real one. 100,000 rows take 0.3 to 1.4 seconds, and 13 of 19 searches found fewer. The service can't sort all of them instead: it only reads the new size of a file when its row is shown.
 - **The typed part of a name is marked,** by the same rules as the search, so `kokken` marks `Køkken`. Only the first place of each part.
-- **A list shows at most 300,000 rows** and says so at the end. The count is always the real one. In a taller list than 16.7 million pixels, browsers no longer place things exactly.
 
 ---
 
@@ -585,6 +586,7 @@ React only ever gets the rows on screen. As JSON, 100,000 rows are 10 MB and 60 
 | Command | Gives back |
 |---|---|
 | `open_folder(folder, arrangement, name)` | list id, how many rows there are, and the row of `name` |
+| `open_search(id, query, folder, everywhere, sorting, path)` | the same for the results of a search, with the first 200 rows. Nothing after a newer search |
 | `list_rows(list, start, count)` | the rows for that part of the list |
 | `check_list(list, ids)` | nothing, or what is different since the last time and where these ids are now |
 | `arrange_list(list, arrangement, ids)` | the same, after sorting or after hidden files were shown or hidden |
@@ -601,18 +603,20 @@ React only ever gets the rows on screen. As JSON, 100,000 rows are 10 MB and 60 
 - **Hidden files.** At first this is as in Explorer. Files that Windows protects, such as `desktop.ini`, are never shown. The status line says how many are left out.
 - **Names.** Show Windows' display name for its own folders (`SHGFI_DISPLAYNAME`), so a Danish Windows says Dokumenter. The address and "Copy path" show the real path.
 - **Icons.** Our own folder icon, and Phosphor icons for common file types. Programs, shortcuts and unknown types use the Windows icon, loaded after scrolling stops, kept in memory, and served from `icon://` as BMP. One thread must ask Windows for a first icon before others do, or they are told that there is none.
-- **History.** A search is a step too, so going back leads to the results again. Every step remembers the cursor and how far the list was scrolled. There is no button for going up, because the path in the header does the same.
+- **History.** A search is a step too, so going back leads to the results again. Every step remembers the cursor, how far the list was scrolled and how results were sorted. There is no button for going up, because the path in the header does the same.
 - **Pinned folders.** The pin in the pane header adds the open folder to the sidebar or takes it out. Desktop, Documents and Downloads are there from the start.
 - **Opening.** Files open with `ShellExecuteExW` on a worker thread. A shortcut to a folder opens that folder in Klarsyn. Places Klarsyn can't show, such as Control Panel, Network and the Recycle Bin, open in Explorer.
 - **Long and odd names.** Paths over 260 characters and names such as `nul` or ones ending in a dot must be listed, renamed and deleted. `winfs` uses `\\?\` paths for this. Opening goes through Windows' shell, which can't do all of them: with a long path it depends on the program that opens the file, and nothing opens from a folder whose name ends in a dot. The window then says why.
 
 ### Tabs and panes
 
-- Tabs belong to the window. Each tab remembers one or two panes, their folders and their order.
-- The active pane has a coloured edge. Everything typed or pressed goes to it.
-- Search results open in the active pane as an ordinary list, so they can be sorted, selected and dragged into the other pane.
-- Tabs come back after a restart. Dragging files over a tab opens it after 600 ms.
-- Below 900 px width only the active pane shows, with a button to switch.
+- Tabs belong to the window. Each tab remembers one or two panes, their folders and their order, and is called after its active pane.
+- **A new tab** shows the folder that is open, with the cursor in the search field. The tab to the right takes the place of a closed one. Closing the last one closes the window, and it is there the next time.
+- **Tabs come back after a restart.** One with a search comes back as its folder, so no file holds what somebody searched for. Only the tab on the screen is opened, the others when somebody goes to them. A folder that is gone by then says so.
+- **Two panes** are equally wide. The second one is the same folder at first. With Ctrl+1 it is only hidden, and Ctrl+2 brings it back as it was.
+- The active pane has a coloured edge. Everything typed or pressed goes to it, and only that one says how complete the index is.
+- Search results open in the active pane as an ordinary list, so they can be sorted, selected and, from phase 5 on, dragged into the other pane. Dragging files over a tab opens it after 600 ms.
+- Below 900 px width only the active pane shows, with a button to switch. In a pane under 400 px the size of files is left out, and under 330 px the date too. The header of a narrow pane has only the last two folders of the path, and a long path under a result loses its beginning.
 
 ### Keys
 
@@ -626,7 +630,8 @@ None of these use Ctrl+Alt, because that is AltGr on a Danish keyboard and Ctrl+
 | Ctrl+Tab, Ctrl+Shift+Tab | Next tab, previous tab |
 | Ctrl+1, Ctrl+2, F6 | One pane, two panes, switch pane |
 | F7, F8 | Copy or move the selection to the other pane |
-| Enter, Ctrl+Enter, Shift+Enter | Open, open in a new tab, open in the other pane. For a file in the search results Ctrl+Enter shows it in its folder |
+| Enter, Ctrl+Enter, Shift+Enter | Open, open in a new tab, open in the other pane. For a file in the search results Ctrl+Enter shows it in its folder. Shift+Enter shows a file in its folder in the other pane, and the keys stay where they are |
+| Down in the search field | Go to the list. Ctrl+F goes back |
 | Alt+Left or Backspace, Alt+Right, Alt+Up | Back, forward, up. The side buttons of a mouse go back and forward too |
 | Ctrl+L | Type an address |
 | F2, Delete, Shift+Delete, Ctrl+Z | Rename, Recycle Bin, delete permanently, undo |
@@ -783,9 +788,16 @@ Rows slide under the pane header, so the header and the menus need a real blur. 
   backdrop-filter: url(#frost) saturate(1.6);
 }
 
-/* on the box that scrolls, so rows fade before they reach the gap above the header */
+/* on the box that scrolls, so rows fade before they reach the gap above the header. Behind the names
+   of the columns there are none, so those can be read */
 .pane-scroll {
-  mask-image: linear-gradient(to bottom, transparent 0 6px, rgb(0 0 0 / 0.7) 16px 44px, #000 54px);
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0 6px,
+    rgb(0 0 0 / 0.7) 16px 40px,
+    transparent 50px 72px,
+    #000 80px
+  );
 }
 ```
 
@@ -862,7 +874,8 @@ All text lives in `locales/en.ts` and `locales/da.ts`. The Danish file has the t
 | Folders that can't be opened | {n} folders can't be opened, so their files are missing from the results. | {n} mapper kan ikke åbnes, så filerne i dem mangler i resultaterne. |
 | Headings | Names, System and app folders | Navne, System- og programmapper |
 | End of a long list | Only the first {n} are shown. Type more to find the rest. | Kun de første {n} vises. Skriv mere for at finde resten. |
-| A row that is gone | This file isn't there any more. | Filen findes ikke længere. |
+| Too many results, below the list | The best {n} of {m} are shown. Type more to sort them. | De bedste {n} af {m} vises. Skriv mere for at sortere dem. |
+| The same on a column | There are too many results to sort. Type more. | Der er for mange resultater til at sortere dem. Skriv mere. |
 | Opening what is gone | "{name}" isn't there any more. It was moved, renamed or deleted. | "{name}" findes ikke længere. Den er flyttet, omdøbt eller slettet. |
 | Long path | The path of "{name}" is too long for the program that opens it. Show it in its folder, and move it to a shorter path. | Stien til "{name}" er for lang til det program, der skal åbne den. Vis den i mappen, og flyt den til en kortere sti. |
 | Windows says no | Windows couldn't open "{name}": {reason} | Windows kunne ikke åbne "{name}": {reason} |
@@ -939,15 +952,16 @@ One phase at a time, each on its own branch with a pull request. Search comes fi
 **Read:** 11 (tabs, panes, keys), 13
 **Done when:**
 - Tabs and panes come back after a restart.
-- Every key in the table works on a Danish keyboard.
-- Search results can be selected, sorted and compared with the other pane.
+- Every key in the table that doesn't need file actions works on a Danish keyboard. Win+Shift+E comes in phase 8.
+- Search results can be selected, sorted and looked at beside the other pane.
 
 ### Phase 5: File actions and right-click
 **Read:** 12
 **Done when:**
 - A test proves that the sandbox check stops writes outside the sandbox.
 - Copy, move, rename, delete, new folder and undo pass every `winfs` test in section 17.
-- Copy and paste, and drag and drop, work both ways with Explorer.
+- Copy and paste, and drag and drop, work both ways with Explorer. Files can be dragged into the other pane, and over a tab to open it.
+- The keys for file actions work on a Danish keyboard.
 - Deleting a folder that holds a junction leaves the junction's target untouched.
 - The right-click menu opens within its target.
 
@@ -970,7 +984,7 @@ One phase at a time, each on its own branch with a pull request. Search comes fi
 
 ### Phase 8: Speed
 **Read:** 12 (the fast engine), 14
-**Build:** the hidden ready window, tray icon, start with Windows, the fast engine, and a benchmark command that runs our engine and Explorer's on the same files.
+**Build:** the hidden ready window, tray icon, Win+Shift+E, start with Windows, the fast engine, and a benchmark command that runs our engine and Explorer's on the same files.
 **Done when:**
 - Every target in section 14 is met, or `docs/benchmarks.md` explains why not.
 - The fast engine passes the same safety tests as the normal one.

@@ -1,6 +1,6 @@
 # Progress
 
-**Now:** phase 3 is done and waits in a pull request. Phase 4 is next, in a new session, after the merge.
+**Now:** phase 4 is done and waits in a pull request. Phase 5 is next, in a new session, after the merge.
 
 | Phase | State |
 |---|---|
@@ -8,7 +8,7 @@
 | 1 A name index you can trust | Done |
 | 2 The search window | Done |
 | 3 Browsing | Done |
-| 4 Tabs and two panes | |
+| 4 Tabs and two panes | Done |
 | 5 File actions and right-click | |
 | 6 Search inside files | |
 | 7 USB and external drives | |
@@ -23,7 +23,42 @@
 - **The window in development** talks to whichever of the two is running. Its status line shows how fast typing is. `npm run tauri dev -- --release` has the speed of a finished build.
 - **What needs the installed service** is tested by `scripts/test-installer.ps1`, only on GitHub's machine.
 - **GitHub runs the tests for free,** because the repo is public since 28 December 2026. When it was private, another project had used up the account's minutes.
+- **Trying out a window beside the installed app.** Both use the same browser folder, and WebView2 refuses the second one when its settings are different, such as a debugging port. Give the test its own folder with the environment variable `WEBVIEW2_USER_DATA_FOLDER`.
+- **Trying and measuring the window** goes through WebView2's debugging port. The scripts for typing, scrolling, starting and keys are in `target/drive` on Bekir's laptop. They aren't in git, and `cargo clean` removes them.
 - **The virtual drive test** needs admin rights, so only CI runs it. It prints a seed. The environment variable `KLARSYN_SEED` makes the same random changes again.
+
+## Phase 4
+
+### Done when
+
+| Line | State |
+|---|---|
+| Tabs and panes come back after a restart | Yes. Three tabs, one of them with two panes, were there again after the app was ended by force. The one with a search came back as its folder |
+| Every key in the table that doesn't need file actions works on a Danish keyboard | Yes. All of them reach the window when they are pressed on the Danish layout. What they do was checked in the finished app. For Enter, Ctrl+Enter, Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+W and Ctrl+Shift+T that was with keys sent to the page, because the laptop was in use, and for all others with physical keys |
+| Search results can be selected, sorted and looked at beside the other pane | Yes, on the real index, with results on one side and a folder on the other |
+
+The line about the keys said "every key in the table" before. The keys for files need phase 5, and Win+Shift+E waits for phase 8, so the specification says that now. Dragging files over a tab or into the other pane moved to phase 5 as well.
+
+### What Bekir chose on 29 December 2026
+
+- A new tab shows the folder that is open, with the cursor in the search field.
+- The down arrow goes from the search field to the list, because Delete must mean the file in phase 5.
+- Results have the same column names as folders. The third click puts the best match first again.
+- With more than 100,000 results the best 10,000 are shown, and they can't be sorted.
+
+### What came out differently
+
+- **The service didn't change.** Results go into the same kind of list as folders, so sorting, selecting and live updates were there already. The app fetches all rows for that, which takes at most a quarter of a second for 72,000 results.
+- **The service can't sort by size.** A new file has the size 0 in the index until its row is shown. Sorting everything needs those sizes first.
+- **Typing puts the best match first again,** also after sorting. Otherwise Enter opens another file than the one somebody is looking for.
+- **A search in the other pane** can stop one that is still going on. The window then asks again.
+- **Older mistakes that showed up:** after sorting a folder, the down arrow went to where the first file was by then. After a click on a row, the keys were lost when that row was scrolled away. And a heading in the results could stand in the wrong place.
+
+### For later phases
+
+- Tabs can't be moved, and both panes are equally wide.
+- Enter opens only the file with the cursor, also when several are selected.
+- Sorting by size over the whole drive needs a change in the service, see section 6.
 
 ## Phase 3
 

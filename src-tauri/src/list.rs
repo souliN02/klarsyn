@@ -1,9 +1,11 @@
-//! What is in one folder, and the rows in their order. The window only gets the rows that are on the
-//! screen. It knows each of them by a number that stays the same, however the list is sorted.
+//! What is in one folder or what a search has found, and the rows in their order. The window only
+//! gets the rows that are on the screen. It knows each of them by a number that stays the same,
+//! however the list is sorted.
 
 use std::{
     cmp::Ordering,
     collections::{HashMap, HashSet},
+    mem::take,
     path::Path,
 };
 
@@ -27,6 +29,8 @@ pub enum Column {
     Name,
     Modified,
     Size,
+    /// The best results first, the way a search finds them.
+    Best,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,10 +61,25 @@ pub struct Entry {
     pub item: Item,
 }
 
+/// A file on its way into a list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Named {
+    /// No two files in a list have the same name here. So for a result it is the whole path.
+    pub listed: Listed,
+    /// What it is called on the screen, when that is something else.
+    pub shown: Option<String>,
+    /// A result that comes after all others, whatever the list is sorted by.
+    pub in_system_folder: bool,
+}
+
+impl Named {
+    fn name(&self) -> &str {
+        self.shown.as_ref().unwrap_or(&self.listed.name)
+    }
+}
+
 struct File {
-    listed: Listed,
-    /// What Windows calls it on the screen, when that is something else.
-    shown: Option<String>,
+    named: Named,
     /// Puts the name in Explorer's order.
     key: Vec<u8>,
     /// Only for a file that has a row.
@@ -68,12 +87,31 @@ struct File {
 }
 
 impl File {
-    fn name(&self) -> &str {
-        self.shown.as_ref().unwrap_or(&self.listed.name)
+    fn new(named: Named) -> Self {
+        Self {
+            key: sort_key(named.name()),
+            named,
+            id: None,
+        }
+    }
+
+    /// The same file after something about it has changed.
+    fn with(self, named: Named) -> Self {
+        // Making a key is a third of the work for a big folder
+        let is_same = named.shown == self.named.shown;
+        Self {
+            key: if is_same {
+                self.key
+            } else {
+                sort_key(named.name())
+            },
+            named,
+            id: self.id,
+        }
     }
 
     fn has(&self, attribute: u32) -> bool {
-        self.listed.attributes & attribute != 0
+        self.named.listed.attributes & attribute != 0
     }
 
     fn is_shown(&self, hidden_files: bool) -> bool {
@@ -84,7 +122,7 @@ impl File {
 #[derive(Default)]
 pub struct List {
     arrangement: Arrangement,
-    /// Everything in the folder, in the order that Windows lists it.
+    /// Everything there is, in the order that Windows lists it or the search has found it.
     files: Vec<File>,
     /// The rows from top to bottom, each a position in `files`.
     rows: Vec<u32>,
@@ -113,37 +151,44 @@ impl List {
         self.newest
     }
 
-    /// Takes over what is in the folder now. A file that was there before keeps its id. Gives back
-    /// the ids of the rows that are gone, or `None` when everything is as it was.
-    pub fn update(&mut self, listed: Vec<Listed>, shown: &ShownNames) -> Option<Vec<u32>> {
-        let is_same = |(file, now): (&File, &Listed)| {
-            file.listed == *now && file.shown.as_ref() == shown.get(&now.name)
-        };
-        if self.files.len() == listed.len() && self.files.iter().zip(&listed).all(is_same) {
+    /// Takes over what is there now. A file that was there before keeps its id and its place, so
+    /// results don't jump around while somebody looks at them. Gives back the ids of the rows that
+    /// are gone, or `None` when everything is as it was.
+    pub fn update(&mut self, now: Vec<Named>) -> Option<Vec<u32>> {
+        let is_same = |(file, now): (&File, &Named)| file.named == *now;
+        if self.files.len() == now.len() && self.files.iter().zip(&now).all(is_same) {
             return None;
         }
-        let known = self.files.drain(..);
-        let mut known: HashMap<String, File> = known
-            .map(|mut file| (std::mem::take(&mut file.listed.name), file))
+        let known = self.files.drain(..).enumerate();
+        let mut known: HashMap<String, (usize, File)> = known
+            .map(|(place, mut file)| (take(&mut file.named.listed.name), (place, file)))
             .collect();
-        for listed in listed {
-            let shown = shown.get(&listed.name).cloned();
-            let before = known.remove(&listed.name);
-            let id = before.as_ref().and_then(|file| file.id);
-            // Making a key is a third of the work for a big folder
-            let key = before.filter(|file| file.shown == shown);
-            let key = key.map_or_else(
-                || sort_key(shown.as_ref().unwrap_or(&listed.name)),
-                |file| file.key,
-            );
-            self.files.push(File {
-                listed,
-                shown,
-                key,
-                id,
-            });
+        let mut is_different = false;
+        // A new file goes right above the highest of the known ones that follow it
+        let mut above = usize::MAX;
+        let mut files = Vec::with_capacity(now.len());
+        for named in now.into_iter().rev() {
+            let Some((name, (place, mut file))) = known.remove_entry(&named.listed.name) else {
+                is_different = true;
+                files.push((above, File::new(named)));
+                continue;
+            };
+            above = above.min(place);
+            file.named.listed.name = name;
+            if file.named != named {
+                is_different = true;
+                file = file.with(named);
+            }
+            files.push((place, file));
         }
-        let mut gone: Vec<u32> = known.into_values().filter_map(|file| file.id).collect();
+        files.reverse();
+        files.sort_by_key(|(place, _)| *place);
+        self.files = files.into_iter().map(|(_, file)| file).collect();
+        if !is_different && known.is_empty() {
+            return None;
+        }
+        let gone = known.into_values();
+        let mut gone: Vec<u32> = gone.filter_map(|(_, file)| file.id).collect();
         self.make_rows(&mut gone);
         Some(gone)
     }
@@ -175,20 +220,24 @@ impl List {
             }
         }
         let files = &self.files;
-        self.rows.sort_unstable_by(|a, b| {
-            let (a, b) = (&files[*a as usize], &files[*b as usize]);
+        self.rows.sort_unstable_by(|one, other| {
+            let (first, second) = (&files[*one as usize], &files[*other as usize]);
+            let (a, b) = (&first.named.listed, &second.named.listed);
+            let system = |file: &File| file.named.in_system_folder;
             let folders = match folders_first {
-                true => b.listed.is_folder().cmp(&a.listed.is_folder()),
+                true => b.is_folder().cmp(&a.is_folder()),
                 false => Ordering::Equal,
             };
             let by = match sorting.by {
-                Column::Name => a.key.cmp(&b.key),
-                Column::Modified => a.listed.modified.cmp(&b.listed.modified),
-                Column::Size => a.listed.size.cmp(&b.listed.size),
+                Column::Name => first.key.cmp(&second.key),
+                Column::Modified => a.modified.cmp(&b.modified),
+                Column::Size => a.size.cmp(&b.size),
+                Column::Best => one.cmp(other),
             };
             let by = if sorting.descending { by.reverse() } else { by };
-            let names = || (&a.key, &a.listed.name).cmp(&(&b.key, &b.listed.name));
-            folders.then(by).then_with(names)
+            let names = || (&first.key, &a.name).cmp(&(&second.key, &b.name));
+            let groups = system(first).cmp(&system(second)).then(folders);
+            groups.then(by).then_with(names)
         });
     }
 
@@ -200,16 +249,17 @@ impl List {
 
     fn entry(&self, folder: &Path, position: u32) -> Entry {
         let file = &self.files[position as usize];
+        let listed = &file.named.listed;
         Entry {
             id: file.id.unwrap_or_default(),
             is_hidden: file.has(HIDDEN),
             item: Item {
-                path: folder.join(&file.listed.name).display().to_string(),
-                name: file.name().to_owned(),
+                path: folder.join(&listed.name).display().to_string(),
+                name: file.named.name().to_owned(),
                 marks: Vec::new(),
-                is_folder: file.listed.is_folder(),
-                size: file.listed.size,
-                modified: seconds(file.listed.modified),
+                is_folder: listed.is_folder(),
+                size: listed.size,
+                modified: seconds(listed.modified),
             },
         }
     }
@@ -224,7 +274,7 @@ impl List {
 
     /// The row of the file with this real name.
     pub fn place_of(&self, name: &str) -> Option<usize> {
-        let is_wanted = |position: &u32| self.files[*position as usize].listed.name == name;
+        let is_wanted = |position: &u32| self.files[*position as usize].named.listed.name == name;
         self.rows.iter().position(is_wanted)
     }
 
@@ -245,7 +295,7 @@ impl List {
         let rows = self.rows.len();
         let mut places = (start..start + rows).map(|place| place % rows);
         places.find(|place| {
-            let name = self.files[self.rows[*place] as usize].name();
+            let name = self.files[self.rows[*place] as usize].named.name();
             fold_name(name).starts_with(&letters)
         })
     }
@@ -256,38 +306,51 @@ impl List {
     }
 }
 
+/// From Windows' first year to the one that seconds are counted from.
+const FROM_1601_TO_1970: u64 = 11_644_473_600;
+/// Windows counts dates in steps of a tenth of a microsecond.
+const IN_A_SECOND: u64 = 10_000_000;
+
 /// Windows' own steps since 1601 as seconds since 1970, or 0 for a date outside of that.
 pub fn seconds(windows: u64) -> u32 {
-    let seconds = (windows / 10_000_000).checked_sub(11_644_473_600);
+    let seconds = (windows / IN_A_SECOND).checked_sub(FROM_1601_TO_1970);
     seconds
         .and_then(|seconds| seconds.try_into().ok())
         .unwrap_or(0)
+}
+
+/// The other way around.
+pub fn windows_date(seconds: u32) -> u64 {
+    (u64::from(seconds) + FROM_1601_TO_1970) * IN_A_SECOND
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn file(name: &str, size: u64, modified: u64) -> Listed {
-        Listed {
-            name: name.into(),
-            attributes: if name.ends_with('/') { 0x10 } else { 0 },
-            is_link: false,
-            size,
-            modified,
+    fn file(name: &str, size: u64, modified: u64) -> Named {
+        Named {
+            listed: Listed {
+                name: name.into(),
+                attributes: if name.ends_with('/') { 0x10 } else { 0 },
+                is_link: false,
+                size,
+                modified,
+            },
+            shown: None,
+            in_system_folder: false,
         }
     }
 
-    fn with(attributes: u32, name: &str) -> Listed {
-        Listed {
-            attributes,
-            ..file(name, 0, 0)
-        }
+    fn with(attributes: u32, name: &str) -> Named {
+        let mut file = file(name, 0, 0);
+        file.listed.attributes = attributes;
+        file
     }
 
-    fn list(arrangement: Arrangement, files: Vec<Listed>) -> List {
+    fn list(arrangement: Arrangement, files: Vec<Named>) -> List {
         let mut list = List::new(arrangement);
-        list.update(files, &ShownNames::new());
+        list.update(files);
         list
     }
 
@@ -352,16 +415,15 @@ mod tests {
 
     #[test]
     fn a_file_keeps_its_id_while_the_folder_changes() {
-        let shown = ShownNames::new();
         let start = || vec![file("a", 1, 1), file("b", 1, 1), file("d", 1, 1)];
         let mut list = list(sorted(Column::Name, false), start());
         let row = |id, name: &str| (id, name.to_owned());
         assert_eq!(rows(&list), [row(1, "a"), row(2, "b"), row(3, "d")]);
-        assert_eq!(list.update(start(), &shown), None);
+        assert_eq!(list.update(start()), None);
 
         // One is gone, one is new and one has grown
         let now = vec![file("a", 1, 1), file("c", 1, 1), file("d", 2, 2)];
-        assert_eq!(list.update(now, &shown), Some(vec![2]));
+        assert_eq!(list.update(now), Some(vec![2]));
         assert_eq!(rows(&list), [row(1, "a"), row(4, "c"), row(3, "d")]);
         assert_eq!(list.places(&[3, 2, 1]), [Some(2), None, Some(0)]);
         assert_eq!(list.newest(), 4);
@@ -369,7 +431,7 @@ mod tests {
         assert!(list.arrange(sorted(Column::Name, true)).is_empty());
         assert_eq!(rows(&list), [row(3, "d"), row(4, "c"), row(1, "a")]);
         // The same name again is another file, and may not be selected because the first one was
-        list.update(start(), &shown);
+        list.update(start());
         assert_eq!(list.place_of("b"), Some(1));
         assert_eq!(rows(&list)[1], row(5, "b"));
     }
@@ -432,12 +494,12 @@ mod tests {
 
     #[test]
     fn folders_are_shown_and_sorted_by_what_windows_calls_them() {
-        let shown = ShownNames::from([("Documents".to_owned(), "Zebra".to_owned())]);
-        let files = || vec![file("Documents", 0, 0), file("Music", 0, 0)];
-        let mut list = list(sorted(Column::Name, false), files());
+        let mut files = vec![file("Documents", 0, 0), file("Music", 0, 0)];
+        let mut list = list(sorted(Column::Name, false), files.clone());
         assert_eq!(names(&list), ["Documents", "Music"]);
         // Windows takes a moment to say these names, so they can come later than the files
-        assert_eq!(list.update(files(), &shown), Some(vec![]));
+        files[0].shown = Some("Zebra".into());
+        assert_eq!(list.update(files), Some(vec![]));
         assert_eq!(names(&list), ["Music", "Zebra"]);
         let row = list.rows(Path::new(r"C:\a"), 1, 9).remove(0);
         assert_eq!((row.id, &*row.item.path), (1, r"C:\a\Documents"));
@@ -445,8 +507,49 @@ mod tests {
     }
 
     #[test]
+    fn results_stay_where_they_are_while_others_come_and_go() {
+        let new = |name| file(name, 0, 0);
+        let system = |name| Named {
+            in_system_folder: true,
+            ..new(name)
+        };
+        let best = sorted(Column::Best, false);
+        let best = Arrangement {
+            folders_first: false,
+            ..best
+        };
+        let mut list = list(best, vec![new("d"), new("b/"), new("c"), system("a")]);
+        assert_eq!(names(&list), ["d", "b/", "c", "a"]);
+
+        // Somebody has just saved "c", so a new search finds it first
+        let now = || {
+            let changed = file("c", 7, 7);
+            let system = [system("new 3"), system("a"), system("new 4")];
+            let found = [changed, new("new 1"), new("d"), new("b/"), new("new 2")];
+            [&found[..], &system].concat()
+        };
+        assert_eq!(list.update(now()), Some(vec![]));
+        let order = ["new 1", "d", "b/", "c", "new 2", "new 3", "a", "new 4"];
+        assert_eq!(names(&list), order);
+        assert_eq!(list.update(now()), None);
+        assert_eq!(names(&list), order);
+        let without = now().into_iter().filter(|file| file.name() != "d");
+        assert_eq!(list.update(without.collect()), Some(vec![1]));
+        assert_eq!(names(&list)[..3], ["new 1", "b/", "c"]);
+
+        // System folders stay below the rest, whatever the list is sorted by
+        list.arrange(sorted(Column::Size, true));
+        let by_size = ["b/", "c", "new 1", "new 2", "a", "new 3", "new 4"];
+        assert_eq!(names(&list), by_size);
+        list.arrange(best);
+        assert_eq!(names(&list)[..3], ["new 1", "b/", "c"]);
+    }
+
+    #[test]
     fn dates_outside_of_what_fits_are_left_out() {
         assert_eq!(seconds(134_434_296_000_000_000), 1_798_956_000);
+        assert_eq!(windows_date(1_798_956_000), 134_434_296_000_000_000);
         assert_eq!([seconds(0), seconds(u64::MAX)], [0, 0]);
+        assert_eq!(seconds(windows_date(0)), 0);
     }
 }

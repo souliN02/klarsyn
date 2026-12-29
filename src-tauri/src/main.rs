@@ -8,23 +8,25 @@ mod icons;
 mod list;
 mod lists;
 mod places;
+mod search;
 mod settings;
+#[cfg(test)]
+mod stand_in;
 mod walk;
 
 use klarsyn_protocol::PIPE;
 use tauri::Manager;
 use tokio::sync::OnceCell;
 
-use crate::{client::Client, folders::Folders, icons::Icons, lists::Lists, walk::Walks};
+use crate::{folders::Folders, icons::Icons, lists::Lists, search::Finder};
 
 fn main() -> tauri::Result<()> {
     tauri::Builder::default()
         // In development the service runs in a console window, and Windows doesn't know that one
-        .manage(Client::new(PIPE, !cfg!(dev)))
+        .manage(Finder::new(PIPE, !cfg!(dev)))
         .manage(OnceCell::<Folders>::new())
         .manage(Lists::default())
         .manage(Icons::default())
-        .manage(Walks::default())
         .register_asynchronous_uri_scheme_protocol("icon", icons::serve)
         .setup(|app| {
             let app = app.handle().clone();
@@ -35,10 +37,9 @@ fn main() -> tauri::Result<()> {
         })
         .invoke_handler(tauri::generate_handler![
             commands::status,
-            commands::search,
-            commands::rows,
             commands::open,
             lists::open_folder,
+            lists::open_search,
             lists::check_list,
             lists::list_rows,
             lists::arrange_list,

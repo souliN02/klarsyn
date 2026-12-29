@@ -4,31 +4,16 @@ import type { Address } from "./rust/Address";
 import type { Arrangement } from "./rust/Arrangement";
 import type { Drive } from "./rust/Drive";
 import type { Entry } from "./rust/Entry";
-import type { Found } from "./rust/Found";
-import type { Item } from "./rust/Item";
 import type { Loaded } from "./rust/Loaded";
 import type { Opened } from "./rust/Opened";
 import type { Overview } from "./rust/Overview";
 import type { Place } from "./rust/Place";
 import type { Settings } from "./rust/Settings";
+import type { Sorting } from "./rust/Sorting";
 import type { Status } from "./rust/Status";
 
 /** How many names there are, and how complete that is. Fails with a `Problem`. */
 export const status = () => invoke<Status>("status");
-
-/**
- * Finds names, everywhere or only in this folder. `id` goes up with every search, and there is no
- * answer when a newer one was sent. Without the service only the folder is searched.
- */
-export const search = (id: number, query: string, folder: string, everywhere: boolean) =>
-  invoke<Found | null>("search", { id, query, folder, everywhere });
-
-/**
- * More rows of the search with this number, not counting the ones that the app has added. There is
- * no answer when the service no longer has that list. Fails with a `Problem`.
- */
-export const rows = (search: number, query: string, start: number, count: number) =>
-  invoke<(Item | null)[] | null>("rows", { search, query, start, count });
 
 /** Opens a file. For a shortcut to a folder, that folder comes back. Fails with a `NotOpened`. */
 export const open = (path: string) => invoke<string | null>("open", { path });
@@ -36,6 +21,19 @@ export const open = (path: string) => invoke<string | null>("open", { path });
 /** Makes a list of what is in a folder, and finds the row of `name`. Fails with a `NotOpened`. */
 export const openFolder = (folder: string, arrangement: Arrangement, name: string | null) =>
   invoke<Opened>("open_folder", { folder, arrangement, name });
+/**
+ * Makes a list of the names that fit, everywhere or only in this folder. `id` goes up with every
+ * search, and there is no answer when a newer one was sent. `path` is a file to find the row of.
+ * Without the service only the folder is searched.
+ */
+export const openSearch = (
+  id: number,
+  query: string,
+  folder: string,
+  everywhere: boolean,
+  sorting: Sorting,
+  path: string | null,
+) => invoke<Opened | null>("open_search", { id, query, folder, everywhere, sorting, path });
 export const closeList = (list: number) => invoke<void>("close_list", { list });
 
 /**

@@ -10,7 +10,8 @@ const BY_NAME: Sorting = { by: "name", descending: false };
 const START: Settings = {
   version: 1,
   language: "en",
-  folder: "C:\\",
+  tabs: [],
+  tab: 0,
   pinned: [],
   folders_first: true,
   hidden_files: false,
@@ -22,11 +23,14 @@ type Api = Pick<typeof api, "loadSettings" | "saveSettings">;
 /** What the user has chosen. */
 export class Choices extends Store<{ settings: Settings }> {
   readonly #api: Api;
+  readonly #notSaved: (reason: string) => void;
   #saved: Promise<void> = Promise.resolve();
 
-  constructor(api: Api) {
+  /** `notSaved` is told why something couldn't be saved. The choice counts until the app closes. */
+  constructor(api: Api, notSaved: (reason: string) => void) {
     super({ settings: START });
     this.#api = api;
+    this.#notSaved = notSaved;
   }
 
   load = async () => {
@@ -35,13 +39,12 @@ export class Choices extends Store<{ settings: Settings }> {
     return loaded;
   };
 
-  /** Fails with the reason when it can't be saved. The choice counts until the app is closed. */
   change = (change: Partial<Settings>) => {
     const settings = { ...this.view.settings, ...change };
     this.show({ settings });
     // One after the other, or an older choice could be saved last
     const save = () => this.#api.saveSettings(settings);
-    this.#saved = this.#saved.then(save, save);
+    this.#saved = this.#saved.then(save).catch((reason: unknown) => this.#notSaved(String(reason)));
     return this.#saved;
   };
 

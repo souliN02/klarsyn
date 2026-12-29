@@ -2,23 +2,29 @@ import type * as api from "../../lib/api";
 import { Pages } from "../../lib/pages";
 import type { Arrangement } from "../../lib/rust/Arrangement";
 import type { Entry } from "../../lib/rust/Entry";
+import type { Found } from "../../lib/rust/Found";
 import type { NotOpened } from "../../lib/rust/NotOpened";
+import type { Opened } from "../../lib/rust/Opened";
 import type { Overview } from "../../lib/rust/Overview";
+import type { Sorting } from "../../lib/rust/Sorting";
 import { Store } from "../../lib/store";
 import { rowAfter } from "./keys";
+import { layout } from "./layout";
 import { everything, NOTHING, only, type Selection, sizeOf, toggle, without } from "./selection";
 
-export const ROW = 34;
 /** More rows than fit on a screen, for the first moment of a list. */
 const SCREEN = 60;
-/** How many rows there are above one that is brought into view. */
-const ABOVE = 5;
 /** Letters that follow each other within this time are the start of one name. */
 const TYPING = 1000;
+/** Whoever goes on typing doesn't need the rest of the results. */
+const PAUSE = 250;
+
+export const BEST_FIRST: Sorting = { by: "best", descending: false };
 
 type Api = Pick<
   typeof api,
   | "openFolder"
+  | "openSearch"
   | "checkList"
   | "listRows"
   | "arrangeList"
@@ -27,14 +33,19 @@ type Api = Pick<
   | "closeList"
 >;
 
-export type FolderView = {
-  /** Empty before the first folder is open. */
-  folder: string;
-  /** The number that Rust has for the list, or 0 when the folder couldn't be opened. */
+/** A folder or, when there is a query, what is found in it or everywhere. */
+export type Source = { folder: string; query: string; everywhere: boolean };
+
+export type ListView = {
+  source: Source;
+  sorting: Sorting;
+  /** The number that Rust has for the list, or 0 when there is none. */
   list: number;
   rows: number;
   leftOut: number;
   isReading: boolean;
+  /** What a search has found besides the rows. */
+  found: Found | null;
   problem: NotOpened | null;
   /** The row that the keys go on from. */
   cursor: number;
@@ -50,47 +61,54 @@ export type How = "only" | "toggle" | "range" | "move";
 
 export type Press = Pick<KeyboardEvent, "key" | "ctrlKey" | "shiftKey" | "altKey" | "timeStamp">;
 
-const shape = ({ rows, left_out, is_reading }: Overview) => ({
-  rows,
-  leftOut: left_out,
-  isReading: is_reading,
-});
+const EMPTY: ListView = {
+  source: { folder: "", query: "", everywhere: true },
+  sorting: BEST_FIRST,
+  list: 0,
+  rows: 0,
+  leftOut: 0,
+  isReading: false,
+  found: null,
+  problem: null,
+  cursor: 0,
+  selection: NOTHING,
+  scroll: { top: 0 },
+  reveal: { row: 0 },
+};
 
-const rowsAbove = (row: number) => Math.max(0, row - ABOVE) * ROW;
+/** Goes on counting after the page was loaded again, because the service remembers the highest. */
+let searches = Date.now();
 
-/** The folder in a pane: its rows, what is selected, and what others change in it meanwhile. */
-export class Folder extends Store<FolderView> {
+export const isSearch = ({ query }: Source) => query.trim() !== "";
+
+/** The files in a pane: their rows, what is selected, and what others change in them meanwhile. */
+export class List extends Store<ListView> {
   /** How far the list is scrolled down. The list on the screen keeps this up to date. */
   top = 0;
+  /** How many rows a page has. The list on the screen keeps this up to date too. */
+  page = 10;
 
   readonly #api: Api;
   readonly #pages: Pages<Entry>;
   #newest = 0;
+  #sorting = BEST_FIRST;
   #onScreen: [first: number, last: number] = [0, 0];
   /** The file with the cursor, also when that row was scrolled past long ago. */
   #reached: Entry | undefined;
+  /** Somebody went to a row. Until then the first result is selected, for whoever presses Enter. */
+  #hasChosen = false;
   /** The other end of what a click with Shift selects. */
   #start: number | undefined;
   #letters = "";
   #typedAt = -TYPING;
-  /** Goes up with every folder that is opened, so an older one that is slower is never shown. */
+  #openedAt = 0;
+  /** Goes up with every list that is opened, so an older one that is slower is never shown. */
   #turn = 0;
   #last: Promise<unknown> = Promise.resolve();
-  #isChecking = false;
+  #checking: Promise<void> | null = null;
 
   constructor(api: Api) {
-    super({
-      folder: "",
-      list: 0,
-      rows: 0,
-      leftOut: 0,
-      isReading: false,
-      problem: null,
-      cursor: 0,
-      selection: NOTHING,
-      scroll: { top: 0 },
-      reveal: { row: 0 },
-    });
+    super(EMPTY);
     this.#api = api;
     this.#pages = new Pages(
       (start, count) => api.listRows(this.view.list, start, count),
@@ -108,9 +126,19 @@ export class Folder extends Store<FolderView> {
     return this.#pages.need(first, last);
   };
 
-  /** Opens a folder, with the cursor on `name`. `top` is how far it was scrolled the last time. */
+  /** This list is open already. */
+  isAbout = ({ folder, query, everywhere }: Source) => {
+    const { source, list, problem } = this.view;
+    if (!list || problem || source.folder !== folder || source.query !== query) return false;
+    return !isSearch(source) || source.everywhere === everywhere;
+  };
+
+  /**
+   * Opens a folder or a search, with the cursor on `name`. For a result that is its whole path.
+   * `top` is how far the list was scrolled the last time.
+   */
   open = async (
-    folder: string,
+    source: Source,
     arrangement: Arrangement,
     name: string | null = null,
     top: number | null = null,
@@ -118,45 +146,108 @@ export class Folder extends Store<FolderView> {
     this.#turn += 1;
     const turn = this.#turn;
     const before = this.view.list;
-    const start = { folder, cursor: 0, selection: NOTHING, scroll: { top: 0 } };
+    const { folder, query, everywhere } = source;
+    const start = { ...EMPTY, source: { folder, query, everywhere } };
     try {
-      const { list, place, overview } = await this.#api.openFolder(folder, arrangement, name);
-      const scroll = { top: top ?? rowsAbove(place ?? 0) };
-      const first = Math.floor(scroll.top / ROW);
+      const opened = await this.#ask(source, arrangement, name, turn);
+      if (!opened) return;
+      const { list, overview, rows } = opened;
+      const place = opened.place ?? (overview.found && rows.length > 0 ? 0 : null);
+      const lines = layout(overview.rows, overview.found);
+      const scroll = { top: top ?? lines.topToShow(opened.place ?? 0) };
+      const first = lines.rowAt(scroll.top);
       const load = (start: number, count: number) => this.#api.listRows(list, start, count);
-      const pages = await this.#pages.fetch(first, first + SCREEN, load);
-      const [reached] = place === null ? [] : await load(place, 1);
+      const isHere = rows.length >= Math.min(first + SCREEN, overview.rows);
+      const pages = isHere
+        ? new Map([[0, rows]])
+        : await this.#pages.fetch(first, first + SCREEN, load);
+      const [reached] = place === null ? [] : [rows[place] ?? (await load(place, 1))[0]];
       if (turn !== this.#turn) {
         this.#api.closeList(list);
         return;
       }
       this.#pages.replace(pages);
       this.#newest = overview.newest;
+      this.#sorting = arrangement.sorting;
       this.#onScreen = [first, first + SCREEN];
+      this.#openedAt = performance.now();
       this.top = scroll.top;
-      const cursor = place ?? 0;
       this.#reached = reached;
       this.#start = reached?.id;
+      this.#hasChosen = opened.place !== null;
+      const cursor = place ?? 0;
       const selection = reached ? only([reached.id]) : NOTHING;
-      this.show({ ...start, list, ...shape(overview), problem: null, cursor, selection, scroll });
+      this.show({ ...start, ...this.#shape(overview), list, cursor, selection, scroll });
     } catch (problem) {
       if (turn !== this.#turn) return;
-      this.show({ ...start, list: 0, rows: 0, leftOut: 0, problem: problem as NotOpened });
+      this.#forget();
+      this.show({ ...start, problem: problem as NotOpened });
     }
     if (before) this.#api.closeList(before);
   };
 
-  /** Asks if something in the folder is different by now. */
-  check = async () => {
-    if (this.#isChecking || !this.view.list) return;
-    this.#isChecking = true;
-    await this.#change((list, ids) => this.#api.checkList(list, ids));
-    this.#isChecking = false;
+  async #ask(source: Source, arrangement: Arrangement, name: string | null, turn: number) {
+    const { folder, query, everywhere } = source;
+    if (!isSearch(source)) return this.#api.openFolder(folder, arrangement, name);
+    const { sorting } = arrangement;
+    let opened: Opened | null = null;
+    // There is no answer after a newer search. When that was one in the other pane, ask again
+    while (!opened && turn === this.#turn) {
+      searches += 1;
+      opened = await this.#api.openSearch(searches, query, folder, everywhere, sorting, name);
+    }
+    return opened;
+  }
+
+  close = () => {
+    this.#turn += 1;
+    if (this.view.list) this.#api.closeList(this.view.list);
+    this.#forget();
+    this.show(EMPTY);
+  };
+
+  #forget() {
+    this.#pages.replace(new Map());
+    this.#reached = undefined;
+    this.top = 0;
+  }
+
+  #shape({ rows, left_out, is_reading, found }: Overview) {
+    // With too many results only the best ones are here, and those are never sorted
+    const sorting = found?.is_cut ? BEST_FIRST : this.#sorting;
+    return { rows, leftOut: left_out, isReading: is_reading, found, sorting };
+  }
+
+  /** Asks if something is different by now, and gets the rest of the results. */
+  check = () => {
+    if (!this.view.list) return Promise.resolve();
+    const check = (list: number, ids: number[]) => this.#api.checkList(list, ids);
+    this.#checking ??= this.#change(check).finally(() => {
+      this.#checking = null;
+    });
+    return this.#checking;
+  };
+
+  /** The same for the list on the screen, but not in the way of somebody who is typing. */
+  look = () => {
+    const { found, isReading } = this.view;
+    const isNew = performance.now() - this.#openedAt < PAUSE;
+    return found && isReading && isNew ? Promise.resolve() : this.check();
+  };
+
+  /** Only the first results come at once. Some things can't be done before all of them are here. */
+  #complete = async () => {
+    const { list } = this.view;
+    // The first check can still be one for an older list
+    while (list === this.view.list && this.view.found && this.view.isReading) await this.check();
   };
 
   /** Sorts the list, and shows or hides the hidden files. */
   arrange = (arrangement: Arrangement) =>
-    this.#change((list, ids) => this.#api.arrangeList(list, arrangement, ids), true);
+    this.#change((list, ids) => {
+      this.#sorting = arrangement.sorting;
+      return this.#api.arrangeList(list, arrangement, ids);
+    }, true);
 
   /**
    * Takes over a list that is different by now. Whoever looks at it must not lose their place, so
@@ -167,9 +258,9 @@ export class Folder extends Store<FolderView> {
     isSorted = false,
   ): Promise<void> {
     const change = async () => {
-      const { list, cursor } = this.view;
+      const { list, cursor, rows, found } = this.view;
       const seen: { row: number; id: number }[] = [];
-      for (let row = Math.floor(this.top / ROW); row <= this.#onScreen[1]; row++) {
+      for (let row = layout(rows, found).rowAt(this.top); row <= this.#onScreen[1]; row++) {
         const id = this.row(row)?.id;
         if (id !== undefined) seen.push({ row, id });
       }
@@ -200,38 +291,59 @@ export class Folder extends Store<FolderView> {
     const [ofCursor, ...places] = overview.places;
     const place = ofCursor ?? cursor;
     const kept = seen.findIndex((_, at) => places[at] != null);
-    const [before, now] = [seen[kept]?.row ?? 0, places[kept] ?? 0];
+    const [before, after] = [seen[kept]?.row ?? 0, places[kept] ?? 0];
+    const lines = layout(overview.rows, overview.found);
     // At the very top, somebody wants to see what is new there
-    const moved = this.top > 0 ? now - before : 0;
-    const hasChosen = sizeOf(this.view.selection) > 0;
+    const isKept = this.top > 0 && kept >= 0;
+    const moved = isKept ? after - before : 0;
+    const shift = isKept
+      ? lines.topOf(after) - layout(this.view.rows, this.view.found).topOf(before)
+      : 0;
+    // Whoever sorts without having chosen a file wants to see what comes first now
+    const isAtTop = isSorted && !(this.#hasChosen && sizeOf(this.view.selection) > 0);
     const topNow = () => {
-      if (isSorted) return hasChosen ? rowsAbove(place) : 0;
-      return Math.max(0, this.top + moved * ROW);
+      if (isSorted) return isAtTop ? 0 : lines.topToShow(place);
+      return Math.max(0, this.top + shift);
     };
-    const first = Math.floor(topNow() / ROW);
+    const first = lines.rowAt(topNow());
     const pages = await this.#pages.fetch(first, first + SCREEN);
     if (list !== this.view.list) return;
 
     this.#pages.replace(pages);
     this.#newest = overview.newest;
     const last = Math.max(0, overview.rows - 1);
-    const scroll = isSorted || moved !== 0 ? { top: topNow() } : this.view.scroll;
+    const scroll = isSorted || shift !== 0 ? { top: topNow() } : this.view.scroll;
     if (scroll !== this.view.scroll) this.top = scroll.top;
     // The keys can have moved the cursor while the rows were on their way
     const wanted = this.view.cursor === cursor ? place : this.view.cursor + moved;
+    if (isAtTop) this.#reached = this.row(0);
     this.show({
-      ...shape(overview),
+      ...this.#shape(overview),
       problem: null,
-      cursor: Math.min(wanted, last),
+      cursor: isAtTop ? 0 : Math.min(wanted, last),
       selection: without(this.view.selection, overview.gone),
       scroll,
     });
+    const isNothing = sizeOf(this.view.selection) === 0;
+    if (overview.found && !this.#hasChosen && (isAtTop || isNothing)) this.#selectFirst();
+  }
+
+  /** The best result has the cursor from the start. */
+  #selectFirst() {
+    const first = this.row(0);
+    if (!first) return;
+    this.#reached = first;
+    this.#start = first.id;
+    this.show({ cursor: 0, selection: only([first.id]) });
   }
 
   select = async (row: number, how: How = "only") => {
     const { list, rows } = this.view;
     if (row < 0 || row >= rows) return;
+    this.#hasChosen = true;
+    this.#reached = this.row(row);
     this.show({ cursor: row, reveal: { row } });
+    if (!this.#reached || how === "range") await this.#complete();
     const entry = this.row(row) ?? (await this.#api.listRows(list, row, 1))[0];
     // The next key can be faster than the answer
     if (!entry || list !== this.view.list || row !== this.view.cursor) return;
@@ -247,19 +359,26 @@ export class Folder extends Store<FolderView> {
     if (list === this.view.list && row === this.view.cursor) this.show({ selection });
   };
 
-  selectAll = () => this.show({ selection: everything(this.#newest, this.view.rows) });
+  selectAll = async () => {
+    this.#hasChosen = true;
+    await this.#complete();
+    this.show({ selection: everything(this.#newest, this.view.rows) });
+  };
 
-  selectNothing = () => this.show({ selection: NOTHING });
+  selectNothing = () => {
+    this.#hasChosen = true;
+    this.show({ selection: NOTHING });
+  };
 
   /** Does what a key means in a list, and says whether it means anything. */
-  press = ({ key, ctrlKey, shiftKey, altKey, timeStamp }: Press, page: number) => {
+  press = ({ key, ctrlKey, shiftKey, altKey, timeStamp }: Press) => {
     // Ctrl and Alt together is AltGr, which only types a character
     const isTyped = key.length === 1 && ctrlKey === altKey;
     if (altKey && !isTyped) return false;
     const { cursor, rows, selection } = this.view;
     // The first row has the cursor from the start, but nothing shows that yet
     const isNew = key === "ArrowDown" && cursor === 0 && sizeOf(selection) === 0;
-    const row = isNew ? 0 : rowAfter(key, cursor, rows, page);
+    const row = isNew ? 0 : rowAfter(key, cursor, rows, this.page);
     if (row !== undefined) {
       this.select(row, shiftKey ? "range" : ctrlKey ? "move" : "only");
     } else if (key === " " && timeStamp - this.#typedAt > TYPING) {
@@ -283,8 +402,10 @@ export class Folder extends Store<FolderView> {
     const { list, cursor, selection } = this.view;
     // The same letter again leads to the next name with it
     const isOne = [...this.#letters].every((other) => other === letter);
+    const letters = isOne ? letter : this.#letters;
     const start = isOne && sizeOf(selection) > 0 ? cursor + 1 : cursor;
-    const row = await this.#api.rowStartingWith(list, isOne ? letter : this.#letters, start);
+    await this.#complete();
+    const row = await this.#api.rowStartingWith(list, letters, start);
     if (row !== null && list === this.view.list) await this.select(row);
   }
 }

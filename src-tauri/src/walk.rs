@@ -5,13 +5,13 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError, RwLock,
+        Arc, Mutex, PoisonError, RwLock,
         atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
     },
     time::{Duration, Instant},
 };
 
-use klarsyn_core::{Details, Hits, Index, Query, ROOT};
+use klarsyn_core::{Details, Index, Query, ROOT};
 use klarsyn_protocol::{Results, Row, State};
 use klarsyn_winfs::{Listed, read_folder};
 use rayon::prelude::*;
@@ -34,11 +34,12 @@ pub struct Walked {
     pub closed: usize,
 }
 
-/// The last walk. There is only one, because a big folder takes as much memory as a drive.
+/// The last walk. Whoever types more searches the same folder again. An older one is only kept by
+/// the lists that show what it has found, because a big folder takes as much memory as a drive.
 #[derive(Default)]
 pub struct Walks(Mutex<Option<Arc<Walk>>>);
 
-struct Walk {
+pub struct Walk {
     folder: PathBuf,
     start: Instant,
     /// How many names of the index are on the way to the folder, and not in it.
@@ -46,57 +47,14 @@ struct Walk {
     index: RwLock<Index>,
     closed: AtomicUsize,
     is_done: AtomicBool,
-    /// The number of the last search and what it found, for whoever scrolls through it.
-    found: Mutex<Option<(u64, Hits)>>,
 }
 
 impl Walks {
-    /// Finds names in this folder, among everything that was seen so far. The first search starts
-    /// the walk.
-    pub fn search(&self, id: u64, folder: &Path, query: &Query, limit: usize) -> (Results, Walked) {
-        let walk = self.walk(folder);
-        // From before the search, so it never says more than was true for all of it
-        let is_done = walk.is_done.load(Relaxed);
-        let index = walk.index.read().unwrap_or_else(PoisonError::into_inner);
-        let walked = Walked {
-            names: index.len() - walk.above,
-            closed: walk.closed.load(Relaxed),
-        };
-        let hits = klarsyn_core::search(&[&index], query, || false);
-        let mut hits = hits.unwrap_or_default();
-        let results = Results {
-            total: hits.total(),
-            in_system_folders: hits.in_system_folders(),
-            state: match is_done {
-                true => State::UpToDate,
-                false => State::Building(0),
-            },
-            rows: rows(&index, &mut hits, 0, limit),
-        };
-        *lock(&walk.found) = Some((id, hits));
-        (results, walked)
-    }
-
-    /// More rows of the search with this number, or nothing if it wasn't answered here.
-    pub fn rows(&self, search: u64, start: usize, count: usize) -> Option<Vec<Option<Row>>> {
-        let walk = lock(&self.0).clone()?;
-        let index = walk.index.read().unwrap_or_else(PoisonError::into_inner);
-        let mut found = lock(&walk.found);
-        let (_, hits) = found.as_mut().filter(|(id, _)| *id == search)?;
-        Some(rows(&index, hits, start, count))
-    }
-
-    /// Lets go of the memory when the service answers again.
-    pub fn forget(&self) {
-        *lock(&self.0) = None;
-    }
-
-    fn walk(&self, folder: &Path) -> Arc<Walk> {
-        let mut last = lock(&self.0);
-        let is_good = |walk: &&Arc<Walk>| {
-            let is_done = walk.is_done.load(Relaxed);
-            walk.folder == folder && (!is_done || walk.start.elapsed() < GOOD_FOR)
-        };
+    /// The walk through this folder. It has just begun if there was none, or if that was too long
+    /// ago.
+    pub fn through(&self, folder: &Path) -> Arc<Walk> {
+        let mut last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let is_good = |walk: &&Arc<Walk>| walk.folder == folder && walk.is_good();
         if let Some(walk) = last.as_ref().filter(is_good) {
             return walk.clone();
         }
@@ -108,32 +66,53 @@ impl Walks {
             index: RwLock::new(index),
             closed: AtomicUsize::default(),
             is_done: AtomicBool::default(),
-            found: Mutex::default(),
         });
         let walker = walk.clone();
         spawn_blocking(move || walker.go());
         last.insert(walk).clone()
     }
-}
 
-/// Nothing is left half done when one of these is locked, so it is still good after a crash.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn rows(index: &Index, hits: &mut Hits, start: usize, count: usize) -> Vec<Option<Row>> {
-    let rows = hits.rows(&[index], start..start.saturating_add(count));
-    let rows = rows.unwrap_or_default().into_iter();
-    let row = |row: klarsyn_core::Row| Row {
-        path: row.path,
-        is_folder: row.is_folder,
-        size: row.details.size,
-        modified: row.details.modified,
-    };
-    rows.map(|found| found.map(row)).collect()
+    /// Lets go of the memory when the service answers again.
+    pub fn forget(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
 }
 
 impl Walk {
+    pub fn is_good(&self) -> bool {
+        !self.is_done.load(Relaxed) || self.start.elapsed() < GOOD_FOR
+    }
+
+    /// Finds names among everything that was seen so far, and gives back the best rows.
+    pub fn search(&self, query: &Query, limit: usize) -> (Results, Walked) {
+        // From before the search, so it never says more than was true for all of it
+        let is_done = self.is_done.load(Relaxed);
+        let index = self.index.read().unwrap_or_else(PoisonError::into_inner);
+        let walked = Walked {
+            names: index.len() - self.above,
+            closed: self.closed.load(Relaxed),
+        };
+        let hits = klarsyn_core::search(&[&index], query, || false);
+        let mut hits = hits.unwrap_or_default();
+        let rows = hits.rows(&[&index], 0..limit).unwrap_or_default();
+        let row = |row: klarsyn_core::Row| Row {
+            path: row.path,
+            is_folder: row.is_folder,
+            size: row.details.size,
+            modified: row.details.modified,
+        };
+        let results = Results {
+            total: hits.total(),
+            in_system_folders: hits.in_system_folders(),
+            state: match is_done {
+                true => State::UpToDate,
+                false => State::Building(0),
+            },
+            rows: rows.into_iter().map(|found| found.map(row)).collect(),
+        };
+        (results, walked)
+    }
+
     fn go(self: Arc<Self>) {
         let top = {
             let index = self.index.read().unwrap_or_else(PoisonError::into_inner);
@@ -147,7 +126,7 @@ impl Walk {
                 .par_iter()
                 .map(|(folder, _)| read_folder(folder)?.collect())
                 .collect();
-            // Another folder is searched by now, or the service is back
+            // Nobody looks at this folder any more, or the service is back
             if Arc::strong_count(&self) == 1 {
                 return;
             }
@@ -190,7 +169,7 @@ mod tests {
         let query = Query::parse(&format!("in:\"{}\" {typed}", folder.display()));
         let start = Instant::now();
         loop {
-            let (results, _) = walks.search(1, folder, &query, 99);
+            let (results, _) = walks.through(folder).search(&query, 99);
             if results.state == State::UpToDate {
                 assert_eq!(results.total, results.rows.len());
                 let paths = results.rows.into_iter().flatten().map(|row| row.path);
@@ -235,25 +214,26 @@ mod tests {
         );
         assert_eq!(find(&walks, &folder, "ext:md in:2026"), budget[..1]);
         assert_eq!(find(&walks, &folder, "okonomi"), [""; 0]);
-        let query = Query::parse("ext:md");
-        let (_, walked) = walks.search(7, &folder, &query, 0);
+        let first = walks.through(&folder);
+        let (_, walked) = first.search(&Query::parse("ext:md"), 0);
         assert_eq!((walked.names, walked.closed), (6, 0));
-        assert_eq!(walks.rows(7, 0, 9).unwrap().len(), 1);
-        assert_eq!(walks.rows(2, 0, 9), None);
 
         // The next minute it stays as it was, and after that it is done again
         fs::write(folder.join("budget new.txt"), "").unwrap();
         assert_eq!(find(&walks, &folder, "budget"), budget);
-        let old = lock(&walks.0).take().unwrap();
+        drop(first);
+        let old = walks.0.lock().unwrap().take().unwrap();
         let old = Arc::into_inner(old).unwrap();
-        *lock(&walks.0) = Some(Arc::new(Walk {
+        *walks.0.lock().unwrap() = Some(Arc::new(Walk {
             start: Instant::now() - GOOD_FOR,
             ..old
         }));
         assert_eq!(find(&walks, &folder, "budget").len(), 4);
-        // Another folder is another walk
+        // Another folder is another walk. A list that shows the first one still has it
+        let shown = walks.through(&folder);
         assert_eq!(find(&walks, &above, "outside"), ["budget outside.txt"]);
+        assert!(shown.is_good() && Arc::strong_count(&shown) == 1);
         walks.forget();
-        assert_eq!(walks.rows(1, 0, 9), None);
+        assert!(walks.0.lock().unwrap().is_none());
     }
 }
