@@ -61,6 +61,38 @@ The first installed version needed 75 ms for 95 of 100. A test the night before 
 | Everywhere | 21 ms | 40 ms |
 | Only in one folder | 21 ms | 48 ms |
 
+29 December 2026, after phase 4, when results became an ordinary list. Fourteen other searches, 67 key presses, and the phase 3 version measured with the same script on the same evening. The screen now shows 144 pictures per second, so all numbers are a little lower than before.
+
+| Where | Phase 3 | Phase 4 |
+|---|---|---|
+| Everywhere, one run each | 24 ms, and 95 of 100 within 43 ms | 24 ms and 35 ms |
+| Everywhere, the finished phase 4, middle of five runs | | 16 ms and 29 ms |
+| Only in Documents, middle of three runs | 20 ms and 38 ms | 19 ms and 36 ms |
+| Only in a folder where nearly nothing is found, middle of five runs | | 30 ms and 43 ms |
+
+A search in one folder that finds nothing takes longer, because the app then asks if the service knows that drive at all.
+
+## All results of a search
+
+29 December 2026, asked through the pipe of the installed service, 2.2 million names. The app needs all rows to sort them. This is the time after the first 500 rows.
+
+| Typed | Found | Time | Size |
+|---|---|---|---|
+| `ext:txt` | 10,955 | 55 ms | 1.9 MB |
+| `bu` | 34,035 | 196 ms | 6.6 MB |
+| `ext:png` | 55,010 | 187 ms | 11.0 MB |
+| `ext:dll` | 72,755 | 226 ms | 13.0 MB |
+| `kind:file`, the first 100,000 | 1,837,147 | 381 ms | 19.2 MB |
+| `e`, the first 100,000 | 1,643,654 | 1,401 ms | 18.3 MB |
+
+The service reads the size of a file again when it has changed since it was shown last, which is why `e` takes so long. 13 of 19 searches found fewer than 100,000 names, and all of those were there within 240 ms.
+
+A new, renamed or deleted file was in the results after 0.6 to 1.1 seconds, and in the folder beside them after 0.2 to 0.3 seconds.
+
+## Starting
+
+29 December 2026, from starting the program until its window shows files, the middle of five starts right after each other: 443 ms, and 477 ms for the phase 3 version.
+
 ## Opening a folder with 100,000 files
 
 29 December 2026, the finished app, from the key press until the rows are painted. The files are empty, on the internal drive, and Windows had them in memory. For Explorer it is the time until its status bar says "100,000 items", as another program sees it.
@@ -69,6 +101,8 @@ The first installed version needed 75 ms for 95 of 100. A test the night before 
 |---|---|---|---|
 | Klarsyn, first rows and all of it | 142 ms | 138 ms | 300 ms, and 1 second for all of it |
 | Explorer | 986 ms | 524 ms | |
+
+After phase 4 it is 139 ms, and 153 ms the first time.
 
 A new file in this folder was on the screen after 142 to 315 ms. In a folder with 300 files it took 254 ms. The target is half a second.
 
@@ -83,3 +117,5 @@ A new file in this folder was on the screen after 142 to 315 ms. In a folder wit
 | With a mouse wheel, 60 steps | 182 | 48 of 134 | 0 |
 
 The list is see-through, and the browser scrolls such a box on the same thread that draws the page. `will-change: scroll-position` moves it to the graphics card. No row was ever empty, and a jump to the middle of the list took 9 ms.
+
+After phase 4, with two panes beside each other and a screen with 144 pictures per second: the same folder on the left, and 69,082 results on the right. No frame was late in any of the six, the longest took 17 ms, and no row was empty. A jump to the middle of the results took 13 ms.
