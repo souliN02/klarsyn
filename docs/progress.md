@@ -37,7 +37,7 @@
 | Every key in the table that doesn't need file actions works on a Danish keyboard | Yes. All of them reach the window when they are pressed on the Danish layout. What they do was checked in the finished app. For Enter, Ctrl+Enter, Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+W and Ctrl+Shift+T that was with keys sent to the page, because the laptop was in use, and for all others with physical keys |
 | Search results can be selected, sorted and looked at beside the other pane | Yes, on the real index, with results on one side and a folder on the other |
 
-The first line of the table said "every key" before. The keys for files need phase 5, and Win+Shift+E waits for phase 8, so the specification says that now. Dragging files over a tab or into the other pane moved to phase 5 as well.
+The line about the keys said "every key in the table" before. The keys for files need phase 5, and Win+Shift+E waits for phase 8, so the specification says that now. Dragging files over a tab or into the other pane moved to phase 5 as well.
 
 ### What Bekir chose on 29 December 2026
 
