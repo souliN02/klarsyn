@@ -22,6 +22,25 @@ pub enum Language {
     Da,
 }
 
+/// A tab, the way it comes back after a restart.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+pub struct Tab {
+    /// One for every pane, from left to right.
+    pub folders: Vec<String>,
+    /// The pane that the keys go to.
+    pub active: usize,
+}
+
+impl Tab {
+    fn with(folder: String) -> Self {
+        Self {
+            folders: vec![folder],
+            active: 0,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 // A setting that isn't in the file yet gets its usual value
@@ -29,8 +48,14 @@ pub enum Language {
 pub struct Settings {
     pub version: u32,
     pub language: Language,
-    /// The folder that was open last.
-    pub folder: String,
+    /// The tabs that were open last.
+    pub tabs: Vec<Tab>,
+    /// Which of them was on the screen.
+    pub tab: usize,
+    /// The folder that was open last, in a file from before there were tabs.
+    #[serde(skip_serializing)]
+    #[cfg_attr(test, ts(skip))]
+    folder: Option<String>,
     /// The folders in the sidebar.
     pub pinned: Vec<String>,
     pub folders_first: bool,
@@ -49,7 +74,9 @@ impl Default for Settings {
         Self {
             version: VERSION,
             language: Language::default(),
-            folder: first.display().to_string(),
+            tabs: vec![Tab::with(first.display().to_string())],
+            tab: 0,
+            folder: None,
             pinned: pinned.map(|folder| folder.display().to_string()).collect(),
             folders_first: true,
             hidden_files: explorer_shows_hidden_files(),
@@ -70,6 +97,10 @@ pub fn load(folder: &Path) -> Loaded {
     let settings = fs::read(file(folder)).map(|bytes| serde_json::from_slice(&bytes));
     let was_broken = match settings {
         Ok(Ok(settings)) => {
+            let mut settings: Settings = settings;
+            if let Some(folder) = settings.folder.take() {
+                settings.tabs = vec![Tab::with(folder)];
+            }
             return Loaded {
                 settings,
                 was_broken: false,
@@ -129,6 +160,20 @@ mod tests {
         fs::write(folder.join("settings.json"), old).unwrap();
         assert_eq!(load(&folder), loaded(&danish, false));
         assert!(!danish.pinned.is_empty() && danish.folders_first);
+
+        // And from before there were tabs
+        let old = r#"{ "version": 1, "language": "da", "folder": "C:\\Windows" }"#;
+        fs::write(folder.join("settings.json"), old).unwrap();
+        let mut one_tab = danish;
+        one_tab.tabs = vec![Tab::with(r"C:\Windows".into())];
+        assert_eq!(load(&folder), loaded(&one_tab, false));
+        one_tab.tabs.push(Tab {
+            folders: vec![r"C:\Users".into(), r"C:\".into()],
+            active: 1,
+        });
+        one_tab.tab = 1;
+        save(&folder, &one_tab).unwrap();
+        assert_eq!(load(&folder), loaded(&one_tab, false));
         fs::remove_dir_all(&folder).unwrap();
     }
 }

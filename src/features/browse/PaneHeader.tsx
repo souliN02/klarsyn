@@ -1,37 +1,37 @@
 import {
+  ArrowsLeftRightIcon,
   CaretLeftIcon,
   CaretRightIcon,
   PushPinIcon,
   SlidersHorizontalIcon,
 } from "@phosphor-icons/react";
-import type { ReactNode } from "react";
+import { Fragment, type ReactNode, useId } from "react";
 import { useLanguage } from "../../lib/language";
 import { useNames } from "../../lib/names";
 import { isSame, wayTo } from "../../lib/paths";
 import type { Settings } from "../../lib/rust/Settings";
+import { useView } from "../../lib/store";
+import type { Pane } from "./pane";
 
 /** With more folders than this in the path, the ones in the middle are left out. */
 const MOST = 4;
 
 type PaneHeaderProps = {
-  folder: string;
+  pane: Pane;
   /** What the pane shows instead of the folder, such as the results of a search. */
   title: string | null;
   settings: Settings;
-  /** Somebody is typing an address. */
-  isTyping: boolean;
-  onTyping: (isTyping: boolean) => void;
-  onBack: (() => void) | undefined;
-  onForward: (() => void) | undefined;
-  onOpen: (folder: string) => void;
-  onGo: (typed: string) => void;
   onChange: (change: Partial<Settings>) => void;
+  /** Only with two panes. In a narrow window just one of them is on the screen. */
+  onSwitch: (() => void) | undefined;
 };
 
 /** Floats over the rows: where this is, and the way to other places. */
-export function PaneHeader(props: PaneHeaderProps) {
-  const { folder, title, settings, isTyping, onTyping, onBack, onForward, onGo, onChange } = props;
+export function PaneHeader({ pane, title, settings, onChange, onSwitch }: PaneHeaderProps) {
   const { text } = useLanguage();
+  const { step, canGoBack, canGoForward, isTyping } = useView(pane);
+  const { folder } = step;
+  const view = useId();
   const { pinned } = settings;
   const isPinned = pinned.some((path) => isSame(path, folder));
   const pin = () => {
@@ -40,16 +40,16 @@ export function PaneHeader(props: PaneHeaderProps) {
   };
   return (
     <header className="glass glass-over-content absolute inset-x-2 top-2 z-10 flex h-9.5 items-center rounded-header px-1">
-      <HeaderButton label={text.back} onClick={onBack}>
+      <HeaderButton label={text.back} onClick={canGoBack ? pane.back : undefined}>
         <CaretLeftIcon size={16} />
       </HeaderButton>
-      <HeaderButton label={text.forward} onClick={onForward}>
+      <HeaderButton label={text.forward} onClick={canGoForward ? pane.forward : undefined}>
         <CaretRightIcon size={16} />
       </HeaderButton>
       {isTyping ? (
-        <AddressField folder={folder} onGo={onGo} onClose={() => onTyping(false)} />
+        <AddressField pane={pane} folder={folder} />
       ) : title === null ? (
-        <Path {...props} />
+        <Path pane={pane} folder={folder} pinned={pinned} />
       ) : (
         <h1 className="min-w-0 flex-1 truncate px-2 font-semibold">{title}</h1>
       )}
@@ -58,11 +58,11 @@ export function PaneHeader(props: PaneHeaderProps) {
           <HeaderButton label={isPinned ? text.unpin : text.pin} isOn={isPinned} onClick={pin}>
             <PushPinIcon size={18} weight={isPinned ? "fill" : "regular"} />
           </HeaderButton>
-          <HeaderButton label={text.view} popoverTarget="view">
+          <HeaderButton label={text.view} popoverTarget={view}>
             <SlidersHorizontalIcon size={18} />
           </HeaderButton>
           <div
-            id="view"
+            id={view}
             popover="auto"
             className="glass glass-over-content inset-auto m-0 mt-2 w-52 rounded-control p-2 text-ink opacity-0 transition-opacity duration-150 [position-area:bottom_span-left] open:opacity-100 motion-reduce:transition-none starting:open:opacity-0"
           >
@@ -78,6 +78,13 @@ export function PaneHeader(props: PaneHeaderProps) {
             />
           </div>
         </>
+      )}
+      {onSwitch && (
+        <span className="contents min-[900px]:hidden">
+          <HeaderButton label={text.switchPane} onClick={onSwitch}>
+            <ArrowsLeftRightIcon size={18} />
+          </HeaderButton>
+        </span>
       )}
     </header>
   );
@@ -120,60 +127,66 @@ function Choice({ label, isOn, onChange }: ChoiceProps) {
   );
 }
 
+type PathProps = { pane: Pane; folder: string; pinned: string[] };
+
 /** The folders on the way, from the last pinned one on. What comes before it says nothing new. */
-function Path({ folder, settings, onOpen, onTyping }: PaneHeaderProps) {
+function Path({ pane, folder, pinned }: PathProps) {
   const { text } = useLanguage();
   const way = useNames(wayTo(folder));
-  const isPinned = ({ path }: { path: string }) => settings.pinned.some((pin) => isSame(pin, path));
+  const isPinned = ({ path }: { path: string }) => pinned.some((pin) => isSame(pin, path));
   const shown = way.slice(Math.max(0, way.findLastIndex(isPinned)));
   const isLong = shown.length > MOST;
   const places = isLong ? [...shown.slice(0, 1), ...shown.slice(1 - MOST)] : shown;
+  // In a narrow pane there is only room for the last two
+  const inWide = (at: number) => (at < places.length - 2 ? "@max-[560px]:hidden" : "");
   return (
     <>
       <ol aria-label={text.address} className="flex min-w-0 items-center">
         {places.map(({ path, name }, at) => (
-          <li key={path} className="flex min-w-0 items-center">
-            {at > 0 && <CaretRightIcon size={12} className="mx-0.5 shrink-0" />}
-            {at === 1 && isLong && (
-              <>
+          <Fragment key={path}>
+            {at === 1 && places.length > 2 && (
+              <li
+                className={isLong ? "flex items-center" : "hidden items-center @max-[560px]:flex"}
+              >
+                <CaretRightIcon size={12} className="mx-0.5 shrink-0 @max-[560px]:hidden" />
                 <button
                   type="button"
                   title={folder}
                   aria-label={text.typeAddress}
-                  onClick={() => onTyping(true)}
+                  onClick={() => pane.typeAddress(true)}
                   className="h-7.5 rounded-row px-1.5 hover:bg-row-hover"
                 >
                   …
                 </button>
-                <CaretRightIcon size={12} className="mx-0.5 shrink-0" />
-              </>
+              </li>
             )}
-            <button
-              type="button"
-              title={path}
-              aria-current={at === places.length - 1 ? "page" : undefined}
-              onClick={() => onOpen(path)}
-              className="h-7.5 truncate rounded-row px-1.5 font-semibold hover:bg-row-hover"
-            >
-              {name}
-            </button>
-          </li>
+            <li className={`flex min-w-0 items-center ${inWide(at)}`}>
+              {at > 0 && <CaretRightIcon size={12} className="mx-0.5 shrink-0" />}
+              <button
+                type="button"
+                title={path}
+                aria-current={at === places.length - 1 ? "page" : undefined}
+                onClick={() => pane.open(path)}
+                className="h-7.5 truncate rounded-row px-1.5 font-semibold hover:bg-row-hover"
+              >
+                {name}
+              </button>
+            </li>
+          </Fragment>
         ))}
       </ol>
       <button
         type="button"
         aria-label={text.typeAddress}
         title={text.typeAddress}
-        onClick={() => onTyping(true)}
+        onClick={() => pane.typeAddress(true)}
         className="h-full min-w-6 flex-1 cursor-text"
       />
     </>
   );
 }
 
-type AddressFieldProps = { folder: string; onGo: (typed: string) => void; onClose: () => void };
-
-function AddressField({ folder, onGo, onClose }: AddressFieldProps) {
+function AddressField({ pane, folder }: { pane: Pane; folder: string }) {
   const { text } = useLanguage();
   return (
     <input
@@ -184,10 +197,14 @@ function AddressField({ folder, onGo, onClose }: AddressFieldProps) {
       autoComplete="off"
       spellCheck={false}
       onFocus={(event) => event.target.select()}
-      onBlur={onClose}
+      onBlur={() => pane.typeAddress(false)}
       onKeyDown={(event) => {
-        if (event.key === "Enter") onGo(event.currentTarget.value);
-        else if (event.key === "Escape") onClose();
+        if (event.key === "Enter") {
+          pane.goTo(event.currentTarget.value);
+        } else if (event.key === "Escape") {
+          pane.typeAddress(false);
+          pane.giveKeys();
+        }
       }}
       className="h-7.5 min-w-0 flex-1 rounded-row bg-transparent px-2 select-text"
     />

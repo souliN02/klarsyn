@@ -24,6 +24,9 @@ export class Meter {
   }
 }
 
+/** Section 14 wants the time from a key press to the rows on the screen. Only in development. */
+export const meter = import.meta.env.DEV ? new Meter() : null;
+
 /** Waits until the browser has painted what React has just changed. */
 export function afterPaint(then: () => void) {
   requestAnimationFrame(() => {

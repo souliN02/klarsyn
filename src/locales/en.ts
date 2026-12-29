@@ -3,6 +3,10 @@ export const en = {
   maximise: "Maximise",
   restore: "Restore",
   close: "Close",
+  tabs: "Tabs",
+  newTab: "New tab (Ctrl+T)",
+  closeTab: "Close tab (Ctrl+W)",
+  switchPane: "Show the other pane (F6)",
   settings: "Settings",
   language: "Language",
 
@@ -53,9 +57,11 @@ export const en = {
   nothingFound: (query: string) => `No file or folder has "${query}" in its name.`,
   nothingFoundIn: (query: string, folder: string) =>
     `No file or folder in ${folder} has "${query}" in its name.`,
-  goneRow: "This file isn't there any more.",
   moreThanShown: (shown: string) =>
     `Only the first ${shown} are shown. Type more to find the rest.`,
+  bestOf: (shown: string, total: string) =>
+    `The best ${shown} of ${total} are shown. Type more to sort them.`,
+  tooManyToSort: "There are too many results to sort. Type more.",
 
   start: "Type part of a name",
   examples: [

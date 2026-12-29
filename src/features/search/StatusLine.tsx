@@ -1,10 +1,11 @@
 import { ArrowsClockwiseIcon, CheckCircleIcon, WarningCircleIcon } from "@phosphor-icons/react";
-import type { ReactNode } from "react";
+import { type ReactNode, useEffect, useState } from "react";
 import { type Speech, useLanguage } from "../../lib/language";
 import type { Problem } from "../../lib/rust/Problem";
 import type { State } from "../../lib/rust/State";
 import type { Status } from "../../lib/rust/Status";
 import type { Walked } from "../../lib/rust/Walked";
+import { afterPaint, meter } from "./meter";
 
 /** One line that always says how complete the results are. */
 export function describe({ text, number }: Speech, names: number, state: State) {
@@ -54,6 +55,25 @@ export function StatusLine({ status, children }: { status: Status | null; childr
       <span>{status ? describe(speech, status.names, status.state) : speech.text.connecting}</span>
       {children}
     </>
+  );
+}
+
+/** How long it took until the rows were on the screen. `list` has another number for every search. */
+export function MeterLine({ list }: { list: number }) {
+  const [, setMeasured] = useState(0);
+  // Every new list is painted once
+  useEffect(() => {
+    if (list === 0) return; // only the older results are gone
+    afterPaint(() => {
+      meter?.painted(performance.now());
+      setMeasured(performance.now());
+    });
+  }, [list]);
+  const measured = meter?.result();
+  if (!measured) return null;
+  const { last, most, keys } = measured;
+  return (
+    <span className="ml-4 tabular-nums">{`${last} ms, 95% of ${keys} keys within ${most} ms`}</span>
   );
 }
 

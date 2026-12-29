@@ -5,6 +5,10 @@ export const da: Text = {
   maximise: "Maksimer",
   restore: "Gendan",
   close: "Luk",
+  tabs: "Faner",
+  newTab: "Ny fane (Ctrl+T)",
+  closeTab: "Luk fanen (Ctrl+W)",
+  switchPane: "Vis den anden rude (F6)",
   settings: "Indstillinger",
   language: "Sprog",
 
@@ -54,8 +58,9 @@ export const da: Text = {
   nothingFound: (query) => `Ingen filer eller mapper har "${query}" i navnet.`,
   nothingFoundIn: (query, folder) =>
     `Ingen filer eller mapper i ${folder} har "${query}" i navnet.`,
-  goneRow: "Filen findes ikke længere.",
   moreThanShown: (shown) => `Kun de første ${shown} vises. Skriv mere for at finde resten.`,
+  bestOf: (shown, total) => `De bedste ${shown} af ${total} vises. Skriv mere for at sortere dem.`,
+  tooManyToSort: "Der er for mange resultater til at sortere dem. Skriv mere.",
 
   start: "Skriv en del af et navn",
   examples: [
