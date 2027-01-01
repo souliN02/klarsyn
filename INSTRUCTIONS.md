@@ -591,6 +591,8 @@ React only ever gets the rows on screen. As JSON, 100,000 rows are 10 MB and 60 
 | `arrange_list(list, arrangement, ids)` | the same, after sorting or after hidden files were shown or hidden |
 | `ids_between(list, from, to)` | ids for a Shift+click |
 | `row_starting_with(list, letters, start)` | the next row whose name starts with these letters |
+| `find_rows(list, names)` | the id and the row of every file with one of these names, to select new files |
+| `chosen_rows(rows, most)` | the selected rows, also those that were scrolled away |
 | `close_list(list)` | nothing |
 
 - A list only changes while the window asks for it, so there are no events that can come at the wrong time.
@@ -614,7 +616,7 @@ React only ever gets the rows on screen. As JSON, 100,000 rows are 10 MB and 60 
 - **Tabs come back after a restart.** One with a search comes back as its folder, so no file holds what somebody searched for. Only the tab on the screen is opened, the others when somebody goes to them. A folder that is gone by then says so.
 - **Two panes** are equally wide. The second one is the same folder at first. With Ctrl+1 it is only hidden, and Ctrl+2 brings it back as it was.
 - The active pane has a coloured edge. Everything typed or pressed goes to it, and only that one says how complete the index is.
-- Search results open in the active pane as an ordinary list, so they can be sorted, selected and, from phase 5 on, dragged into the other pane. Dragging files over a tab opens it after 600 ms.
+- Search results open in the active pane as an ordinary list, so they can be sorted, selected and dragged into the other pane. Files that are held over a tab open it after 600 ms.
 - Below 900 px width only the active pane shows, with a button to switch. In a pane under 400 px the size of files is left out, and under 330 px the date too. The header of a narrow pane has only the last two folders of the path, and a long path under a result loses its beginning.
 
 ### Keys
@@ -636,7 +638,11 @@ None of these use Ctrl+Alt, because that is AltGr on a Danish keyboard and Ctrl+
 | F2, Delete, Shift+Delete, Ctrl+Z | Rename, Recycle Bin, delete permanently, undo |
 | Ctrl+C, Ctrl+X, Ctrl+V, Ctrl+A | As everywhere else |
 | Ctrl+Shift+C, Ctrl+Shift+N, Alt+Enter | Copy path, new folder, properties |
+| The menu key, Shift+F10 | The right-click menu |
 | Letters | Jump to the first name that starts with them. The same letter again goes on to the next one |
+
+- In a text field, Delete, Shift+Delete and Ctrl+Z, C, X and V only work on the text, so none of them can do anything to a file. Files on the clipboard are the exception: pasting them in the search field puts them in the folder, because that field has the cursor when the window opens.
+- A key that is held down does a file action only once.
 
 ---
 
@@ -649,7 +655,7 @@ None of these use Ctrl+Alt, because that is AltGr on a Danish keyboard and Ctrl+
 3. Shift+Delete asks first, with the number of files, their size and the first names. Cancel is the default button.
 4. Never overwrite without asking. Offer Replace, Keep both and Skip, show size and date of both files, and offer the same answer for the rest. Folders with the same name are put together, as in Explorer, and only the files that are in both are asked about. A replaced file goes to the Recycle Bin first.
 5. Never follow links when copying or deleting folders. Deleting a junction removes the link and leaves the target alone. The copy of a link is a link to the same place.
-6. A move to another drive deletes the original only after the whole copy has succeeded. When something in a folder can't be copied, the original stays whole.
+6. A move to another drive deletes the original only after the whole copy has succeeded and every file in it was compared with its copy. When something in a folder can't be copied, the original stays whole.
 7. Everything except permanent delete can be undone with Ctrl+Z.
 8. Deleting search results asks first when some of them are under "System and app folders". Ctrl+A reaches the folders of programs all over the drive.
 
@@ -670,7 +676,15 @@ None of these use Ctrl+Alt, because that is AltGr on a Danish keyboard and Ctrl+
 | The name exists already | It overwrites it, because `FOF_NOCONFIRMATION` says yes to everything | Always set `FOF_RENAMEONCOLLISION` |
 | Copying a junction | It copies what the junction leads to. For a junction in a folder it makes an empty folder | Copy links with `CreateDirectoryExW` and `COPY_FILE_COPY_SYMLINK` |
 | `nul`, and names that end in a dot or a space | It doesn't find them | Our own code. They can't go to the Recycle Bin, so ask |
+| `page.htm` has a folder `page_files` beside it | The folder goes along without a word | `FOF_NO_CONNECTED_ELEMENTS` |
 | A file comes back from the Recycle Bin | A small `$I` file stays behind in the bin's folder, also after Windows' own Restore | Nothing. Tests remove the ones they have made |
+
+And two in the clipboard and in dragging:
+
+| Case | What happens | So |
+|---|---|---|
+| Explorer gives files with a path over 259 characters | They have short names, such as `KONOMI~1.TXT`, and a copy would be called that | Ask Windows for the long names of everything that is pasted or dropped |
+| Files are dropped in Explorer, and it has a question | Our window stands still until somebody has answered | Our data object says with `IDataObjectAsyncCapability` that others may take their time |
 
 ### How an action runs
 
@@ -689,7 +703,7 @@ Every action is a job on its own worker thread, so a long copy is never in the w
 4. **Remember** what was done, for Ctrl+Z.
 
 - **Rows** disappear or appear at once. New ones are dimmed until they are there, and so are files that were cut. If something fails, the rows come back with the reason.
-- **Progress.** A small pill at the bottom right shows it when a job takes longer than half a second. A click opens the details, with a button to stop.
+- **Progress.** A small pill at the bottom right shows it when a job takes longer than half a second. A click opens the details, with a button to stop. The pill floats over rows, so it is solid and has no blur.
 - **Stopping** lets go of the file that is being copied. What was copied before stays, and Ctrl+Z takes it away.
 - **A second copy** in the same folder is called `Budget (2).xlsx`, and so is the new one after "Keep both".
 - **Closing the window** while something is being copied hides it. The program ends when the job is done. If there is a question or something has failed, the window comes back.
@@ -707,7 +721,8 @@ Every action is a job on its own worker thread, so a long copy is never in the w
 - Copy and cut put `CF_HDROP` and "Preferred DropEffect" on the clipboard, so files can be copied in Klarsyn and pasted in Explorer, and the other way round.
 - **Dragging is our own code** in `winfs`, with `SHDoDragDrop` to start and our own `IDropTarget` to receive. `tauri-plugin-drag` allows either a copy or a move, never both, and Tauri's own drop events always answer "copy" and don't say if Ctrl or Shift is held. `dragDropEnabled` must stay on, or the browser takes the drops itself. Our target takes the place of Tauri's.
 - Every drag of files, between our own panes too, is a real Windows drag.
-- Same drive moves, another drive copies. Ctrl always copies, Shift always moves. Show which one it will be while dragging.
+- Same drive moves, another drive copies. Ctrl always copies, Shift always moves. A label beside the pointer says which one it will be and where the files go. They only go where it has said they would.
+- After a drop, never tell the other program that the files were moved, or it may delete them. We move them ourselves.
 - Files can be dropped on a pane, on a folder in the list, on a tab, and on the folders and drives in the sidebar. A tab opens when the files are held over it for 600 ms.
 - Development builds only let other programs copy files from outside the sandbox, never move them.
 
@@ -936,7 +951,14 @@ All text lives in `locales/en.ts` and `locales/da.ts`. The Danish file has the t
 | Drive pulled out | {name} was removed. | {name} er fjernet. |
 | Same name exists | "{name}" is already in this folder. | "{name}" findes allerede i mappen. |
 | Buttons | Replace, Keep both, Skip | Erstat, Behold begge, Spring over |
-| Permanent delete | Delete {n} files permanently? They take up {size} and can't be brought back. | Slet {n} filer permanent? De fylder {size} og kan ikke gendannes. |
+| Permanent delete | Delete {n} items permanently? They take up {size} and can't be brought back. | Slet {n} elementer permanent? De fylder {size} og kan ikke gendannes. |
+| Why not to the Recycle Bin | There isn't room for that much in the Recycle Bin. | Der er ikke plads til så meget i papirkurven. |
+| | The Recycle Bin can't keep such a name, or such a long path. | Papirkurven kan ikke gemme sådan et navn eller så lang en sti. |
+| | This drive has no Recycle Bin. | Drevet har ingen papirkurv. |
+| System folders in the results | {n} items are in system and app folders. Windows or some programs may stop working without them. | {n} elementer ligger i system- og programmapper. Windows eller nogle programmer kan holde op med at virke uden dem. |
+| Something was left out | "{name}" wasn't copied. Another program has it open. Close it there and try again. | "{name}" blev ikke kopieret. Et andet program har den åben. Luk den der, og prøv igen. |
+| Stopped | Stopped. What was copied is still there, and Ctrl+Z takes it away. | Stoppet. Det, der blev kopieret, ligger der stadig. Ctrl+Z fjerner det igen. |
+| While dragging | Move to {folder}, Copy to {folder} | Flyt til {folder}, Kopiér til {folder} |
 
 Bekir reads the Danish lines before release.
 
@@ -945,7 +967,7 @@ Bekir reads the Danish lines before release.
 ## 17. Tests and CI
 
 - **`core`:** the table in section 6, plus `proptest`: for random names and random queries, the index must give the same answer as checking every name one by one. Same for text search with `fold_text` and `glob_contains`.
-- **`winfs`:** real files in a temporary folder inside the sandbox. Cover paths of 300 characters, names such as `nul`, read-only files, files another program holds open, junctions that point upwards, a full disk, and cancelling halfway. A full disk and a move to another drive need a virtual drive and admin rights, so only GitHub's machine tests those. Tests that use the Recycle Bin take their own files out again.
+- **`winfs`:** real files in a temporary folder inside the sandbox. Cover paths of 300 characters, names such as `nul`, read-only files, files another program holds open, junctions that point upwards, a full disk, and cancelling halfway. A full disk and a move to another drive need a virtual drive and admin rights, so only GitHub's machine tests those. Tests that use the Recycle Bin take their own files out again, and tests of the clipboard have one of their own, so nobody loses what they have copied. In the app, random actions on real files are all undone again, and nothing may be lost on the way.
 - **`service`:** the trust test from section 7 on a small virtual NTFS drive made with `diskpart`. Pipe tests as a normal user: a second pipe with the same name must fail, too long messages must be refused, and names from another profile must not come back.
 - **Text files for tests:** a `.docx` with a word cut into pieces, a PDF with words split over lines, a scanned PDF without text, one with a password, a broken one, and a very large text file.
 - **React:** Vitest for selection, keys and the search box, including answers that arrive in the wrong order.
