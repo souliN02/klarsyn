@@ -92,7 +92,7 @@ pub fn hold(path: &Path) -> File {
         .unwrap()
 }
 
-pub fn set_attributes(path: &Path, attributes: &[&str]) {
+pub fn attrib(path: &Path, attributes: &[&str]) {
     run("attrib", &[attributes, &[&text(path)]].concat());
 }
 

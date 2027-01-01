@@ -3,4 +3,4 @@
 /**
  * Why files don't go to the Recycle Bin.
  */
-export type ForGood = "wanted" | "too_large" | "bad_path" | "no_bin";
+export type ForGood = "wanted" | "too_large" | "bad_path" | "unread" | "no_bin";

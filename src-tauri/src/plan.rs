@@ -3,16 +3,21 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    ffi::OsString,
-    fs,
+    fs, io,
     path::{Path, PathBuf},
 };
 
 use klarsyn_core::next_name;
-use klarsyn_winfs::{FileError, Listed, Progress, as_written, details, is_same_drive, read_folder};
+use klarsyn_winfs::{
+    FileError, Listed, Progress, as_written, details, exactly, is_same_drive, read_folder,
+};
 use rayon::prelude::*;
 
 use crate::{actions::Answer, lists::Chosen};
+
+/// From so many files on it is faster to read their whole folder than to ask about each of them. Not
+/// for a few, because a folder can hold a million others. The tests only have a few files.
+const MANY: usize = if cfg!(test) { 2 } else { 100 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Way {
@@ -43,7 +48,9 @@ pub struct Clash {
 
 impl Clash {
     pub fn can_replace(&self) -> bool {
-        self.put.listed.is_folder() == self.old.is_folder()
+        let is_same_kind = self.put.listed.is_folder() == self.old.is_folder();
+        // It would go away together with the folder that it is in
+        is_same_kind && !is_in(&self.put.from, &self.old_path)
     }
 }
 
@@ -61,6 +68,8 @@ pub struct Plan {
     /// What can't be done, and why.
     pub failed: Vec<(PathBuf, FileError)>,
     names: Names,
+    /// The folder that they go to with everything in it, when there are many.
+    there: Option<(PathBuf, Names)>,
 }
 
 /// How a folder that files come from lies to the one that they go to.
@@ -81,15 +90,16 @@ impl Plan {
             return Err(FileError::Gone);
         }
         let target = real(into);
-        let mut plan = Self::default();
+        let mut plan = Self {
+            there: (files.len() >= MANY).then(|| all_in(into)).flatten(),
+            ..Self::default()
+        };
         let mut sources = HashMap::new();
         // Somebody waits for the rows to go, and the disk answers many questions at once
+        let known = Known::new(&files);
         let look = |from: PathBuf| match progress.is_stopped() {
             true => Err((from, FileError::Stopped)),
-            false => match details(&from) {
-                Ok(listed) => Ok((written(&from, &listed), listed)),
-                Err(why) => Err((from, why.into())),
-            },
+            false => known.look(&from).map_err(|why| (from, why.into())),
         };
         let files: Vec<_> = files.into_par_iter().map(look).collect();
         for file in files {
@@ -147,8 +157,13 @@ impl Plan {
             self.put_beside(put);
             return;
         }
+        let is_free = self
+            .there
+            .as_ref()
+            .is_some_and(|(folder, there)| put.to.parent() == Some(folder) && !there.has(&put.to));
         // When this fails for another reason than a free place, the engine finds that out as well
-        let Ok(mut old) = details(&put.to) else {
+        let old = if is_free { None } else { details(&put.to).ok() };
+        let Some(mut old) = old else {
             self.puts.push(put);
             return;
         };
@@ -206,6 +221,48 @@ impl Plan {
     }
 }
 
+/// What is in the folders that many of the files come from.
+struct Known(HashMap<PathBuf, HashMap<String, Listed>>);
+
+impl Known {
+    fn new(files: &[PathBuf]) -> Self {
+        let mut counts = HashMap::new();
+        for folder in files.iter().filter_map(|file| file.parent()) {
+            *counts.entry(folder).or_insert(0) += 1;
+        }
+        let many = counts.into_iter().filter(|(_, count)| *count >= MANY);
+        let read = many.filter_map(|(folder, _)| {
+            let files = read_folder(folder).ok()?.flatten();
+            let files = files.map(|file| (file.name.clone(), file));
+            Some((folder.to_owned(), files.collect()))
+        });
+        Self(read.collect())
+    }
+
+    /// The path of a file with its name as it is on the disk, and what there is to know about it.
+    fn look(&self, from: &Path) -> io::Result<(PathBuf, Listed)> {
+        // Only by exactly the same name, because in some folders `a` and `A` are two files
+        let listed = || {
+            let folder = self.0.get(from.parent()?)?;
+            folder.get(from.file_name()?.to_str()?)
+        };
+        if let Some(listed) = listed() {
+            return Ok((from.to_owned(), listed.clone()));
+        }
+        let listed = details(from)?;
+        Ok((written(from, &listed), listed))
+    }
+}
+
+/// A folder and everything in it, or nothing when that can't be read.
+fn all_in(folder: &Path) -> Option<(PathBuf, Names)> {
+    let mut names = Names::default();
+    for file in read_folder(folder).ok()? {
+        names.take(&folder.join(file.ok()?.name));
+    }
+    Some((folder.to_owned(), names))
+}
+
 impl Source {
     fn new(folder: &Path, into: &Path, target: &Path, is_move: bool) -> Self {
         let way = match is_move {
@@ -218,6 +275,29 @@ impl Source {
             way,
         }
     }
+}
+
+/// The file that somebody replaces can be one that goes somewhere itself. That has to come first,
+/// or the new one would go there. This can't go round in a circle, because every file goes to a
+/// place that is less deep than the one it comes from.
+pub fn in_order(replacing: Vec<(Put, PathBuf)>) -> Vec<(Put, PathBuf)> {
+    let (mut left, mut groups) = (replacing, Vec::new());
+    while !left.is_empty() {
+        let mut places = Names::default();
+        for (_, old) in &left {
+            places.take(old);
+        }
+        let is_replaced = |put: &Put| put.from.ancestors().any(|above| places.has(above));
+        let (first, last): (Vec<_>, Vec<_>) =
+            left.into_iter().partition(|(put, _)| is_replaced(put));
+        if last.is_empty() {
+            groups.push(first);
+            break;
+        }
+        groups.push(last);
+        left = first;
+    }
+    groups.into_iter().rev().flatten().collect()
 }
 
 /// The names that new files are going to have, so no two of them get the same.
@@ -260,6 +340,12 @@ pub fn outermost(mut files: Vec<Chosen>) -> Vec<Chosen> {
     files
 }
 
+/// Whether this is the folder or something in it. Windows doesn't care about capitals.
+pub fn is_in(path: &Path, folder: &Path) -> bool {
+    let [path, folder] = [path, folder].map(|path| path.to_string_lossy().to_lowercase());
+    Path::new(&path).starts_with(folder)
+}
+
 /// The name of a file, or the letter of a drive.
 pub fn name_of(path: &Path) -> String {
     let name = path.file_name().unwrap_or(path.as_os_str());
@@ -271,15 +357,8 @@ pub fn is_there(path: &Path) -> bool {
     details(path).is_ok()
 }
 
-fn is_real_folder(listed: &Listed) -> bool {
+pub fn is_real_folder(listed: &Listed) -> bool {
     listed.is_folder() && !listed.is_link
-}
-
-/// The form of a path that Windows takes as it is, for long paths and names such as `nul`.
-pub fn exactly(path: &Path) -> PathBuf {
-    let mut exact = OsString::from(r"\\?\");
-    exact.push(path);
-    exact.into()
 }
 
 /// The one path of a folder that can be reached in many ways: through links, with a short name, or

@@ -146,6 +146,8 @@ export const da: Text = {
     wanted: "",
     too_large: "Der er ikke plads til så meget i papirkurven.",
     bad_path: "Papirkurven kan ikke gemme sådan et navn eller så lang en sti.",
+    unread:
+      "Windows viser ikke alt, hvad der er i den, så ingen ved, om den kan være i papirkurven.",
     no_bin: "Drevet har ingen papirkurv.",
   },
   deletePermanently: "Slet permanent",
@@ -198,12 +200,19 @@ export const da: Text = {
     into_itself: "En mappe kan ikke lægges ind i sig selv. Vælg en anden mappe.",
     still_going:
       "Den sidste handling er stadig i gang. Vent, til den er færdig, eller stop den nederst til højre.",
+    busy: "Klarsyn er ikke færdig med den endnu. Vent, til den sidste handling er færdig, og prøv igen.",
+    changed: "Den blev ændret imens, så den fik lov at blive. Se på den, og prøv igen.",
+    only_copied: "Den blev kopieret, men originalen er der også stadig.",
+    not_on_disk:
+      "Det kopierede er ikke en fil på et drev. Ligger det i en zip-fil, så pak den ud først.",
     bad_name:
       'Windows tillader ikke det navn. Undgå \\ / : * ? " < > | og et punktum til sidst, eller vælg et andet.',
   },
   windowsSays: (reason) => `Windows siger: ${reason}`,
   othersFailed: (count) =>
     count === 1 ? "1 anden blev også sprunget over." : `${count} andre blev også sprunget over.`,
+  showThem: "Vis dem",
+  andMore: (count) => `Og ${count} til.`,
 
   gone: (name) => `"${name}" findes ikke længere. Den er flyttet, omdøbt eller slettet.`,
   tooLong: (name) =>

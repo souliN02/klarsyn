@@ -163,6 +163,14 @@ pub enum Reason {
     IntoItself,
     /// An action that was started later isn't done yet, so nobody means an older one.
     StillGoing,
+    /// Another action in this window isn't done with it yet.
+    Busy,
+    /// It isn't the file that the question was about, or there is something new in the folder.
+    Changed,
+    /// It should have moved to another drive, and the original couldn't be deleted.
+    OnlyCopied,
+    /// What was copied isn't a file on a drive, such as something in a zip file.
+    NotOnDisk,
     /// Windows doesn't allow this name.
     BadName,
     /// What Windows says about it, in the language of Windows.
@@ -203,6 +211,8 @@ pub enum ForGood {
     TooLarge,
     /// The path is too long, or Windows can't work with the name.
     BadPath,
+    /// This user may not see everything in the folder, so nobody knows whether it fits.
+    Unread,
     /// This drive has none, or it was turned off.
     NoBin,
 }

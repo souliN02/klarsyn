@@ -1,10 +1,10 @@
 //! Looking at files before something is done with them. Nothing in here changes anything.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, Metadata},
     io,
-    os::windows::ffi::OsStrExt,
+    os::windows::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
 };
 
@@ -24,7 +24,7 @@ use windows::{
 
 use crate::{
     error::FileError,
-    files::{LeftOut, Progress},
+    files::{LeftOut, Progress, place_in},
     folder::exactly,
     shell::{LONGEST, text},
 };
@@ -37,29 +37,123 @@ pub struct Measured {
     pub bytes: u64,
     /// Windows' engine can work with every path in it.
     pub fits: bool,
+    /// Something in it couldn't be read, so there is more.
+    pub is_partial: bool,
 }
 
-/// Adds up everything in a file or a folder, without following links. What can't be read isn't
-/// counted. `progress` is only there to stop it, and then the numbers are too small.
-pub fn measure(path: &Path, progress: &Progress) -> Measured {
-    let mut all = Measured {
+impl Measured {
+    const NOTHING: Self = Self {
         files: 0,
         bytes: 0,
-        fits: fits(path),
+        fits: true,
+        is_partial: false,
     };
-    let mut add = |path: &Path, data: &Metadata| {
-        all.files += 1;
-        all.bytes += size(data);
-        all.fits = all.fits && fits(path);
-        true
-    };
-    if let Ok(data) = fs::symlink_metadata(exactly(path)) {
-        add(path, &data);
-        if data.is_dir() {
-            inside(path, progress, add);
+
+    fn add(&mut self, path: &Path, data: &Metadata) {
+        self.files += 1;
+        self.bytes += size(data);
+        self.fits = self.fits && fits(path);
+    }
+
+    /// A folder that is gone by now isn't missing.
+    fn lacks(&mut self, unread: &[LeftOut]) {
+        let is_missing = |folder: &LeftOut| !matches!(folder.why, FileError::Gone);
+        self.is_partial = unread.iter().any(is_missing);
+    }
+}
+
+/// Adds up everything in a file or a folder, without following links. `progress` is only there to
+/// stop it, and then the numbers are too small.
+pub fn measure(path: &Path, progress: &Progress) -> Measured {
+    try_measure(path, progress).unwrap_or(Measured::NOTHING)
+}
+
+fn try_measure(path: &Path, progress: &Progress) -> io::Result<Measured> {
+    let data = fs::symlink_metadata(exactly(path))?;
+    let mut all = Measured::NOTHING;
+    all.add(path, &data);
+    if data.is_dir() {
+        let unread = inside(path, progress, |path, data| {
+            all.add(path, data);
+            true
+        });
+        all.lacks(&unread);
+    }
+    Ok(all)
+}
+
+/// A file, a link, or a folder with everything in it, the way it was when somebody looked. Whoever
+/// agrees to lose files means these, and not what has come since then.
+#[derive(Debug)]
+pub struct Contents {
+    path: PathBuf,
+    /// It begins with the file or folder itself, and a folder comes before what is in it.
+    pub(crate) all: Vec<(PathBuf, Metadata)>,
+    pub(crate) unread: Vec<LeftOut>,
+}
+
+impl Contents {
+    pub fn of(path: &Path, progress: &Progress) -> Result<Self, FileError> {
+        let data = fs::symlink_metadata(exactly(path))?;
+        let is_folder = data.is_dir();
+        let mut contents = Self {
+            path: path.to_owned(),
+            all: vec![(path.to_owned(), data)],
+            unread: Vec::new(),
+        };
+        if is_folder {
+            contents.unread = inside(path, progress, |path, data| {
+                contents.all.push((path.to_owned(), data.clone()));
+                true
+            });
+        }
+        Ok(contents)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn size(&self) -> Measured {
+        let mut size = Measured::NOTHING;
+        for (path, data) in &self.all {
+            size.add(path, data);
+        }
+        size.lacks(&self.unread);
+        size
+    }
+
+    /// The same files, after the first of them has got another name.
+    pub fn moved_to(mut self, to: &Path) -> Self {
+        for (path, _) in &mut self.all {
+            *path = place_in(path, &self.path, to);
+        }
+        self.path = to.to_owned();
+        self
+    }
+
+    /// Whether this is still the same file. For a folder nobody knows that before it is emptied.
+    pub fn check_same(&self) -> Result<(), FileError> {
+        let now = fs::symlink_metadata(exactly(&self.path))?;
+        let what = |data: &Metadata| {
+            let date = data.is_file().then(|| data.last_write_time());
+            (data.file_type(), size(data), date)
+        };
+        match self.all.first() {
+            Some((_, old)) if what(old) != what(&now) => Err(FileError::Changed),
+            _ => Ok(()),
         }
     }
-    all
+
+    /// Whether nothing has come since then.
+    pub(crate) fn check_nothing_new(&self, progress: &Progress) -> Result<(), FileError> {
+        let now = Self::of(&self.path, progress)?;
+        let known: HashSet<&Path> = self.all.iter().map(|(path, _)| &**path).collect();
+        match now.all.iter().all(|(path, _)| known.contains(&**path)) {
+            true => Ok(()),
+            false => Err(FileError::Changed),
+        }
+    }
 }
 
 /// The size that a file adds up to. Folders and links have none.
@@ -150,6 +244,8 @@ pub enum NoBin {
     TooLarge,
     /// It is too long, or has a name that Windows' engine can't work with.
     BadPath,
+    /// This user may not see everything in the folder, so nobody knows how large it is.
+    Unread,
     /// This drive has none, or it was turned off.
     NoBin,
 }
@@ -157,7 +253,9 @@ pub enum NoBin {
 #[derive(Debug, Default)]
 pub struct Checked {
     pub fitting: Fitting,
-    pub others: Vec<(PathBuf, Measured, NoBin)>,
+    pub others: Vec<(Contents, NoBin)>,
+    /// These aren't there any more, or can't be looked at.
+    pub failed: Vec<(PathBuf, FileError)>,
 }
 
 /// Finds out which files can go to the Recycle Bin. Windows would delete the others for good. After
@@ -166,30 +264,46 @@ pub fn check_for_bin(paths: Vec<PathBuf>, progress: &Progress) -> Checked {
     let mut checked = Checked::default();
     let mut bins = HashMap::new();
     for path in paths {
-        let size = measure(&path, progress);
+        let size = match try_measure(&path, progress) {
+            Ok(size) => size,
+            Err(why) => {
+                checked.failed.push((path, why.into()));
+                continue;
+            }
+        };
         // The drive that the file is on. When it is a link, that can be another one than it leads to
         let drive = drive_of(path.parent().unwrap_or(&path)).unwrap_or_default();
         let room = bins
             .entry(drive)
             .or_insert_with_key(|drive| room_in_bin(drive));
-        // Windows may count what a file takes on the drive, and that is in steps of 4 KB
-        let needed = size.bytes + size.files * 4096;
-        let why = match room {
-            None => NoBin::NoBin,
-            Some(_) if !size.fits => NoBin::BadPath,
-            Some(left) if *left < needed => NoBin::TooLarge,
-            Some(left) => {
-                *left -= needed;
-                checked.fitting.0.push((path, size));
-                continue;
-            }
-        };
-        checked.others.push((path, size, why));
+        match take_room(room, size) {
+            Ok(()) => checked.fitting.0.push((path, size)),
+            Err(why) => match Contents::of(&path, progress) {
+                Ok(contents) => checked.others.push((contents, why)),
+                Err(why) => checked.failed.push((path, why)),
+            },
+        }
     }
     if progress.is_stopped() {
         return Checked::default();
     }
     checked
+}
+
+/// `room` is what is left in the bin, or nothing when there is none.
+fn take_room(room: &mut Option<u64>, size: Measured) -> Result<(), NoBin> {
+    // Windows may count what a file takes on the drive, and that is in steps of 4 KB
+    let needed = size.bytes + size.files * 4096;
+    match room {
+        None => Err(NoBin::NoBin),
+        Some(_) if !size.fits => Err(NoBin::BadPath),
+        Some(_) if size.is_partial => Err(NoBin::Unread),
+        Some(left) if *left < needed => Err(NoBin::TooLarge),
+        Some(left) => {
+            *left -= needed;
+            Ok(())
+        }
+    }
 }
 
 /// How many bytes the Recycle Bin of a drive can hold, or nothing when it has none.
@@ -268,9 +382,10 @@ mod tests {
     }
 
     fn reasons(checked: &Checked) -> Vec<(&str, NoBin)> {
-        let others = checked.others.iter();
-        let others =
-            others.map(|(path, _, why)| (path.file_name().unwrap().to_str().unwrap(), *why));
+        let others = checked.others.iter().map(|(contents, why)| {
+            let name = contents.path().file_name().unwrap();
+            (name.to_str().unwrap(), *why)
+        });
         others.collect()
     }
 
@@ -384,13 +499,31 @@ mod tests {
         assert!(checked.fitting.files().next().is_none() && checked.others.is_empty());
     }
 
+    /// Only looks, so nothing is deleted here.
+    #[test]
+    fn a_folder_that_cannot_be_read_is_not_said_to_fit() {
+        let folder = sandbox("unread");
+        let secret = folder.join("top").join("secret");
+        fs::create_dir_all(&secret).unwrap();
+        sparse(&secret.join("huge.bin"), 1 << 40);
+        let whose = secret.display().to_string();
+        let can_read = fs::read_dir(&secret).is_ok();
+        run("icacls", &[&whose, "/deny", "*S-1-1-0:(RD)"]);
+        let is_refused = fs::read_dir(&secret).is_err();
+        let checked = check_for_bin(vec![folder.join("top")], &Progress::default());
+        run("icacls", &[&whose, "/remove:d", "*S-1-1-0"]);
+        assert!(can_read && is_refused);
+        assert_eq!(reasons(&checked), [("top", NoBin::Unread)]);
+    }
+
     #[test]
     fn a_drive_can_be_without_a_bin() {
         assert_eq!(room(None, None, 2000), Some(100));
         assert_eq!(room(Some(0), Some(3), 2000), Some(3 << 20));
         assert_eq!(room(Some(1), Some(3), 2000), None);
         assert_eq!(room_in_bin(r"1:\"), None);
+        assert_eq!(take_room(&mut None, Measured::NOTHING), Err(NoBin::NoBin));
         let checked = check_for_bin(vec![r"1:\a.txt".into()], &Progress::default());
-        assert_eq!(reasons(&checked), [("a.txt", NoBin::NoBin)]);
+        assert!(matches!(checked.failed[..], [(_, FileError::Gone)]));
     }
 }

@@ -3,17 +3,19 @@
 //! that failed half way can be undone up to there.
 
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     mem::{discriminant, take},
     path::{Path, PathBuf},
     sync::Arc,
+    thread,
+    time::{Duration, Instant},
 };
 
 use klarsyn_core::{is_allowed, next_name};
 use klarsyn_winfs::{
-    Binned, Checked, FileError, Fitting, LeftOut, Listed, Measured, Moved, NoBin, Progress,
-    check_for_bin, copy, delete, details, make_file, make_folder, measure, move_files, read_folder,
-    recycle, remove_empty, rename, restore,
+    Arrived, Binned, Checked, Contents, FileError, Fitting, LeftOut, Listed, Measured, NoBin,
+    Progress, check_for_bin, copy_files, delete_files, details, make_file, make_folder, measure,
+    move_files, read_folder, recycle, remove_empty, rename, restore, set_attributes,
 };
 
 use crate::{
@@ -21,11 +23,11 @@ use crate::{
         Action, Amount, Answer, Failed, ForGood, Items, Kind, Outcome, Question, Reason, Stage,
     },
     commands::Item,
-    jobs::{App, Running, Shared, lock},
+    jobs::{App, Group, Running, Shared, Wish, lock},
     list::seconds,
     lists::Chosen,
     overlay::Coming,
-    plan::{Names, Plan, Put, Way, is_there, name_of, outermost},
+    plan::{Names, Plan, Put, Way, in_order, is_in, is_real_folder, is_there, name_of, outermost},
 };
 
 /// The window only needs these to select them.
@@ -34,14 +36,24 @@ const MOST_MADE: usize = 1000;
 const MOST_FAILED: usize = 100;
 /// How many names there are in a question.
 const MOST_NAMES: usize = 5;
+/// Most jobs are done long before this. Somebody who moves some files out of a folder and then deletes
+/// the folder is hardly faster.
+const PATIENCE: Duration = Duration::from_secs(1);
 
 /// Something that was really done.
 #[derive(Debug)]
 pub enum Event {
     Made(PathBuf),
     Moved(Move),
-    Recycled { path: PathBuf, bin: Binned },
-    Removed(PathBuf),
+    Recycled {
+        path: PathBuf,
+        bin: Binned,
+    },
+    /// An empty folder, with the marks that it had.
+    Removed {
+        folder: PathBuf,
+        attributes: u32,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -62,6 +74,10 @@ pub struct Work<'a> {
     shared: Arc<Shared>,
     running: Arc<Running>,
     app: &'a dyn App,
+    /// Why it takes files away, if it does.
+    wish: Option<Wish>,
+    /// When the first file was touched. Every question comes before that.
+    began: Instant,
     outcome: Outcome,
     events: Vec<Event>,
     /// What isn't where it was before the job.
@@ -74,6 +90,8 @@ impl<'a> Work<'a> {
             shared,
             running,
             app,
+            wish: None,
+            began: Instant::now(),
             outcome: Outcome::default(),
             events: Vec::new(),
             gone: Vec::new(),
@@ -85,18 +103,22 @@ impl<'a> Work<'a> {
         self.outcome.was_stopped |= done.is_err();
         self.outcome.can_undo = !self.events.is_empty();
         // Whoever hears that the job is done can undo it from then on
-        self.remember(self.running.id);
-        self.shared.has_taken(&self.gone);
-        self.shared.overlay.end(self.running.id, self.gone);
+        let job = self.running.id;
+        self.remember(job, self.began);
+        self.shared.has_taken(job, &self.gone);
+        self.shared.overlay.end(job, self.gone);
         self.running.set_stage(Stage::Done(self.outcome));
         self.shared.tell_window(&self.running, self.app);
     }
 
-    /// Puts what was done on the list for Ctrl+Z.
-    pub fn remember(&mut self, job: u32) {
+    /// Puts what was done on the list for Ctrl+Z. That goes by when a job began, because a short one
+    /// can begin and end while a long one goes on.
+    fn remember(&mut self, job: u32, began: Instant) {
         let events = take(&mut self.events);
         if !events.is_empty() {
-            lock(&self.shared.done).push((job, events));
+            let mut done = lock(&self.shared.done);
+            let place = done.partition_point(|group| group.began <= began);
+            done.insert(place, Group { began, job, events });
         }
     }
 
@@ -107,7 +129,7 @@ impl<'a> Work<'a> {
                 self.bring(files, &into, false)
             }
             Action::Move { items, into } => {
-                let files = self.files_to_take(items);
+                let files = self.files_to_take(items, Wish::Move(into.clone()));
                 self.bring(files, &into, true)
             }
             Action::Paste { into } => self.paste(&into),
@@ -134,25 +156,55 @@ impl<'a> Work<'a> {
         files
     }
 
-    /// The same for an action that takes them away, without the ones that another job is busy with.
-    /// Somebody who presses Delete twice means the same files.
-    fn files_to_take(&mut self, items: Items) -> Vec<Chosen> {
+    /// The same for an action that takes them away.
+    fn files_to_take(&mut self, items: Items, wish: Wish) -> Vec<Chosen> {
+        self.wish = Some(wish);
         let mut files = outermost(self.files(items));
-        files.retain(|file| !self.is_going(&file.path));
+        self.wait_for_others(files.iter().map(|file| &*file.path));
+        files.retain(|file| self.may_take(&file.path));
         files
     }
 
-    /// As long as this job hasn't hidden anything itself, that is for another one.
-    fn is_going(&self, path: &Path) -> bool {
-        self.shared.overlay.is_going(path)
+    fn wait_for_others<'b>(&self, files: impl Iterator<Item = &'b Path> + Clone) {
+        let start = Instant::now();
+        while start.elapsed() < PATIENCE
+            && !self.running.progress.is_stopped()
+            && files.clone().any(|path| self.shared.overlay.is_busy(path))
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Leaves out what another job is busy with. That is told, unless it does the same with it,
+    /// because somebody who presses Delete twice means the same files. Only before this job has
+    /// hidden anything itself.
+    fn may_take(&mut self, path: &Path) -> bool {
+        let overlay = &self.shared.overlay;
+        if !overlay.is_going(path) && !overlay.is_busy(path) {
+            return true;
+        }
+        if !self.is_double(path, false) {
+            self.fail_as(path, Reason::Busy);
+        }
+        false
+    }
+
+    /// Another job does the same with this file, or has just done it.
+    fn is_double(&self, path: &Path, or_was_done: bool) -> bool {
+        let job = self.running.id;
+        let is_same = |wish| self.shared.is_taken(path, wish, job, or_was_done);
+        self.wish.as_ref().is_some_and(is_same)
     }
 
     /// Hides the rows of files that go away. Another job can have begun with some of them in the
     /// meantime, and then they are left out.
-    fn hide(&self, paths: &mut Vec<PathBuf>) {
-        let _only_this_job = lock(&self.shared.hiding);
-        paths.retain(|path| !self.is_going(path));
-        self.show(paths.clone(), Vec::new());
+    fn hide<T>(&mut self, mut files: Vec<T>, path: impl Fn(&T) -> &Path) -> Vec<T> {
+        let shared = self.shared.clone();
+        let _only_this_job = lock(&shared.hiding);
+        files.retain(|file| self.may_take(path(file)));
+        let going = files.iter().map(|file| path(file).to_owned());
+        self.show(going.collect(), Vec::new());
+        files
     }
 
     fn go_on(&self) -> Done {
@@ -172,10 +224,15 @@ impl<'a> Work<'a> {
     /// Shows the lists what is going to be true. All open folders are read again for that, so this is
     /// for a whole step of a job and not for every file.
     fn show(&self, going: Vec<PathBuf>, coming: Vec<Coming>) {
+        if let Some(wish) = &self.wish {
+            self.shared.takes(self.running.id, wish, &going);
+        }
         self.shared.overlay.set(self.running.id, going, coming);
     }
 
-    fn start(&self, all: Amount) {
+    /// From here on files are touched.
+    fn start(&mut self, all: Amount) {
+        self.began = Instant::now();
         let done = Amount::default();
         let name = String::new();
         self.running.set_stage(Stage::Working { done, all, name });
@@ -198,10 +255,9 @@ impl<'a> Work<'a> {
         }
     }
 
-    /// A file couldn't be taken away. That is no mistake when another job has just done it.
+    /// A file couldn't be taken away. That is no mistake when another job has just done the same.
     fn fail_to_take(&mut self, path: &Path, why: FileError) {
-        let is_copy = self.running.kind() == Kind::Copy;
-        if is_copy || !matches!(why, FileError::Gone) || !self.shared.has_just_gone(path) {
+        if !matches!(why, FileError::Gone) || !self.is_double(path, true) {
             self.fail(path, why);
         }
     }
@@ -218,17 +274,19 @@ impl<'a> Work<'a> {
         }
     }
 
-    /// What there is in all of these, or as one file for each that Windows moves in one step.
-    fn amount<'b>(&self, files: impl Iterator<Item = (&'b Path, bool)>) -> Done<Amount> {
+    /// What there is in all of these. The bytes come along when that is a single file, or something
+    /// that Windows does in one step. Then nothing is looked up on the disk.
+    fn amount<'b>(&self, files: impl Iterator<Item = (&'b Path, Option<u64>)>) -> Done<Amount> {
         let mut all = Amount::default();
-        for (path, at_once) in files {
+        for (path, bytes) in files {
             self.go_on()?;
-            let size = match at_once {
-                true => Amount { files: 1, bytes: 0 },
-                false => measure(path, &self.running.progress).into(),
-            };
-            all.files += size.files;
-            all.bytes += size.bytes;
+            match bytes {
+                Some(bytes) => {
+                    all.files += 1;
+                    all.bytes += bytes;
+                }
+                None => all.add(measure(path, &self.running.progress)),
+            }
         }
         self.go_on()?;
         Ok(all)
@@ -248,13 +306,17 @@ impl Work<'_> {
                 return Ok(());
             }
         };
+        if clipped.paths.is_empty() {
+            self.fail_as(Path::new(""), Reason::NotOnDisk);
+            return Ok(());
+        }
         let files = Items::Paths(clipped.paths);
         if !clipped.is_cut {
             let files = self.files(files);
             return self.bring(files, into, false);
         }
         self.running.set_kind(Kind::Move);
-        let files = self.files_to_take(files);
+        let files = self.files_to_take(files, Wish::Move(into.to_owned()));
         let done = self.bring(files, into, true);
         // Whoever has stopped it before it began, or closes the program that is in the way, can
         // still paste them
@@ -278,19 +340,18 @@ impl Work<'_> {
             }
         };
         for (path, why) in take(&mut plan.failed) {
-            if !is_move || !self.is_going(&path) {
-                self.fail_to_take(&path, why);
-            }
+            self.fail_to_take(&path, why);
         }
         self.settle(&mut plan, is_move)?;
-        let mut old = plan.replacing.iter().map(|(_, old)| old.clone()).collect();
-        let (_, for_good) = self.check_for_bin(&mut old, false)?;
+        let old = plan.replacing.iter().map(|(_, old)| old.clone());
+        let for_good = self.check_for_bin(old.collect(), false)?.others;
+        let mut for_good = by_path(for_good);
 
         let shared = self.shared.clone();
         let only_this_job = lock(&shared.hiding);
         if is_move {
-            plan.puts.retain(|put| !self.is_going(&put.from));
-            plan.replacing.retain(|(put, _)| !self.is_going(&put.from));
+            plan.puts.retain(|put| self.may_take(&put.from));
+            plan.replacing.retain(|(put, _)| self.may_take(&put.from));
         }
         let from = plan.all_puts().filter(|_| is_move).map(|put| &put.from);
         // A path that both goes and comes keeps its row
@@ -302,15 +363,31 @@ impl Work<'_> {
         });
         self.show(going, coming.collect());
         drop(only_this_job);
-        let sizes = plan
-            .all_puts()
-            .map(|put| (&*put.from, put.way == Way::Move));
-        self.start(self.amount(sizes)?);
+        let sizes = plan.all_puts().map(|put| {
+            let bytes = if put.way == Way::Move {
+                0
+            } else {
+                put.listed.size
+            };
+            let is_known = put.way == Way::Move || !is_real_folder(&put.listed);
+            (&*put.from, is_known.then_some(bytes))
+        });
+        let all = self.amount(sizes)?;
+        self.start(all);
 
-        self.put_all(plan.puts)?;
-        for (put, old) in plan.replacing {
+        let mut stuck = self.put_all(plan.puts);
+        for (put, old) in in_order(plan.replacing) {
             self.go_on()?;
-            self.replace(put, old, &for_good);
+            let from = put.from.clone();
+            // What is in its way should have gone somewhere else itself
+            let is_stuck = stuck.iter().any(|from| is_in(from, &old));
+            if is_stuck {
+                self.fail(&from, FileError::Exists);
+            }
+            let agreed = for_good.remove(&old);
+            if is_stuck || !self.replace(put, old, agreed) {
+                stuck.push(from);
+            }
         }
         for folder in plan.emptied {
             self.go_on()?;
@@ -325,7 +402,7 @@ impl Work<'_> {
         while let Some(clash) = plan.clashes.pop_front() {
             // What is in its way can be the file itself, when another job has just moved it there
             let from = &clash.put.from;
-            if is_move && self.is_going(from) {
+            if is_move && !self.may_take(from) {
                 continue;
             }
             if !is_there(from) {
@@ -352,73 +429,55 @@ impl Work<'_> {
         Ok(())
     }
 
-    fn put_all(&mut self, puts: Vec<Put>) -> Done {
-        let (at_once, others): (Vec<_>, Vec<_>) =
-            puts.into_iter().partition(|put| put.way == Way::Move);
-        let paths = at_once.iter().map(|put| (put.from.clone(), put.to.clone()));
-        let paths: Vec<_> = paths.collect();
-        if let Some((first, _)) = paths.first() {
-            self.running.set_name(name_of(first));
+    /// Gives back the files that haven't come to their new place.
+    fn put_all(&mut self, puts: Vec<Put>) -> Vec<PathBuf> {
+        let is_copy = puts.first().is_some_and(|put| put.way == Way::Copy);
+        let paths = puts.iter().map(|put| (put.from.clone(), put.to.clone()));
+        let (paths, progress) = (paths.collect::<Vec<_>>(), &self.running.progress);
+        let arrived = match is_copy {
+            true => copy_files(&paths, progress),
+            false => move_files(&paths, progress),
+        };
+        let mut stuck = Vec::new();
+        for (put, arrived) in puts.into_iter().zip(arrived) {
+            let from = put.from.clone();
+            if !self.has_arrived(put, arrived) {
+                stuck.push(from);
+            }
         }
-        let moved = move_files(&paths, &self.running.progress);
-        for (put, moved) in at_once.into_iter().zip(moved) {
-            self.has_moved(put, moved);
-        }
-        for put in others {
-            self.go_on()?;
-            self.put(put);
-        }
-        self.go_on()
+        stuck
     }
 
     /// Says whether there is something at the new place now.
     fn put(&mut self, put: Put) -> bool {
-        self.running.set_name(name_of(&put.from));
-        let progress = &self.running.progress;
-        if put.way != Way::Copy {
-            let moved = move_files(&[(put.from.clone(), put.to.clone())], progress).pop();
-            return moved.is_some_and(|moved| self.has_moved(put, moved));
-        }
-        match copy(&put.from, &put.to, progress) {
-            Ok(left_out) => {
-                self.events.push(Event::Made(put.to.clone()));
-                self.has_made(put.to);
-                self.fail_all(left_out);
-                true
-            }
-            Err(why) => {
-                self.fail(&put.from, why);
-                false
-            }
-        }
+        self.put_all(vec![put]).is_empty()
     }
 
-    /// Writes down what came of a move. Says whether there is something at the new place now.
-    pub fn has_moved(&mut self, put: Put, moved: Result<Moved, FileError>) -> bool {
-        let at_once = put.way == Way::Move;
-        let Put { from, to, .. } = put;
-        match moved {
-            // It was only copied. The original is still there, whole, so undo takes away the copy
-            Ok(Moved { to, left_out }) if !left_out.is_empty() => {
-                self.events.push(Event::Made(to.clone()));
-                self.has_made(to);
+    /// Writes down what came of it. Says whether there is something at the new place now.
+    pub fn has_arrived(&mut self, put: Put, arrived: Result<Arrived, FileError>) -> bool {
+        let Put { from, to, way, .. } = put;
+        let at_once = way == Way::Move;
+        match arrived {
+            Ok(Arrived { to, left_out }) => {
+                self.has_made(to.clone());
+                if way != Way::Copy && left_out.is_empty() {
+                    self.gone.push(from.clone());
+                    self.events.push(Event::Moved(Move { from, to, at_once }));
+                    return true;
+                }
+                // The original is still there, whole, so undo takes away the copy
+                self.events.push(Event::Made(to));
+                let is_stop = |one: &LeftOut| matches!(one.why, FileError::Stopped);
+                if way != Way::Copy && !left_out.iter().all(is_stop) {
+                    self.fail_as(&from, Reason::OnlyCopied);
+                }
                 self.fail_all(left_out);
-                true
-            }
-            Ok(Moved { to, .. }) => {
-                self.gone.push(from.clone());
-                self.events.push(Event::Moved(Move {
-                    from,
-                    to: to.clone(),
-                    at_once,
-                }));
-                self.has_made(to);
                 true
             }
             // The whole copy can be there when a part of the original couldn't be deleted. Then the
             // copy may be all that is left of a file, so undo brings it back
             Err(why) => {
-                let has_come = !at_once && has_come(&why, &to);
+                let has_come = way == Way::MoveByCopying && has_come(&why, &to);
                 self.fail_to_take(&from, why);
                 if has_come {
                     self.events.push(Event::Moved(Move { from, to, at_once }));
@@ -429,42 +488,47 @@ impl Work<'_> {
     }
 
     /// Puts a new file in the place of an old one. When that fails, the old one is back at once.
-    pub fn replace(&mut self, put: Put, old: PathBuf, for_good: &HashSet<PathBuf>) {
+    /// `agreed` is the old one when somebody has agreed to lose it. Says whether the new one is there.
+    // shortcut: in a protected folder this asks for admin rights twice for every file, until somebody
+    // says no. Give Windows' engine all of them together when that happens to anybody
+    pub fn replace(&mut self, put: Put, old: PathBuf, agreed: Option<Contents>) -> bool {
         if !is_there(&old) {
-            self.put(put);
-            return;
+            return self.put(put);
         }
-        if for_good.contains(&old) {
-            self.replace_for_good(put, old);
-            return;
+        if let Some(agreed) = agreed {
+            return self.replace_for_good(put, agreed);
         }
         // Not the progress of the job, because a stop may not come between the two halves
-        let alone = Progress::default();
+        let alone = self.running.progress.alone();
         let checked = check_for_bin(vec![old.clone()], &alone);
-        if let Some((_, _, why)) = checked.others.first() {
+        if let Some((_, why)) = checked.others.first() {
             self.fail(&old, no_longer(*why));
-            return;
+            return false;
         }
-        let Some((_, binned)) = self.to_bin(checked.fitting, &alone).pop() else {
-            return;
-        };
-        match binned {
-            Ok(bin) => {
+        match self.to_bin(checked.fitting, &alone).pop() {
+            Some((_, Ok(bin))) => {
                 let path = old.clone();
                 self.events.push(Event::Recycled {
                     path,
                     bin: bin.clone(),
                 });
-                if !self.put(put) {
+                let has_come = self.put(put);
+                if !has_come {
                     self.take_out_again(old, bin);
                 }
+                has_come
             }
-            Err(why) => self.fail(&old, why),
+            Some((_, Err(why))) => {
+                self.fail(&old, why);
+                false
+            }
+            None => self.put(put), // it has just gone
         }
     }
 
     fn take_out_again(&mut self, old: PathBuf, bin: Binned) {
-        let restored = restore(vec![(bin, old.clone())], &Progress::default()).pop();
+        let alone = self.running.progress.alone();
+        let restored = restore(vec![(bin, old.clone())], &alone).pop();
         match restored {
             Some(Err(why)) => self.fail(&old, why), // Ctrl+Z tries it once more
             _ => _ = self.events.pop(),
@@ -473,27 +537,33 @@ impl Work<'_> {
 
     /// The old one can't go to the Recycle Bin, and somebody has agreed to lose it. It only goes
     /// when the new one is there.
-    fn replace_for_good(&mut self, put: Put, old: PathBuf) {
+    fn replace_for_good(&mut self, put: Put, agreed: Contents) -> bool {
+        let old = agreed.path().to_owned();
         let is_folder = put.listed.is_folder();
         let aside = Names::default().beside(&old, is_folder);
-        if let Err(why) = rename(&old, &aside) {
-            self.fail(&old, why);
-            return;
-        }
+        let aside = match agreed.check_same().and_then(|()| rename(&old, &aside)) {
+            Ok(aside) => aside,
+            Err(why) => {
+                self.fail(&old, why);
+                return false;
+            }
+        };
         let at = self.events.len();
         self.events.push(Event::Moved(Move {
             from: old.clone(),
             to: aside.clone(),
             at_once: true,
         }));
-        let done = match self.put(put) {
-            true => delete(&aside, &Progress::default()),
-            false => rename(&aside, &old),
+        let (has_come, alone) = (self.put(put), self.running.progress.alone());
+        let done = match has_come {
+            true => delete_files(vec![agreed.moved_to(&aside)], &alone).pop(),
+            false => Some(rename(&aside, &old).map(drop)),
         };
         match done {
-            Ok(()) => _ = self.events.remove(at),
-            Err(why) => self.fail(&aside, why),
+            Some(Err(why)) => self.fail(&aside, why),
+            _ => _ = self.events.remove(at),
         }
+        has_come
     }
 
     /// Removes a folder after everything in it was moved. Something can be left that was skipped or
@@ -502,10 +572,12 @@ impl Work<'_> {
         if !read_folder(&folder).is_ok_and(|mut items| items.next().is_none()) {
             return;
         }
+        // Such as the one that says that it has its own icon
+        let attributes = details(&folder).map_or(0, |listed| listed.attributes);
         match remove_empty(&folder) {
             Ok(()) => {
                 self.gone.push(folder.clone());
-                self.events.push(Event::Removed(folder));
+                self.events.push(Event::Removed { folder, attributes });
             }
             Err(why) => self.fail(&folder, why),
         }
@@ -516,21 +588,23 @@ impl Work<'_> {
 
 impl Work<'_> {
     fn recycle(&mut self, items: Items) -> Done {
-        let files = self.files_to_take(items);
+        let files = self.files_to_take(items, Wish::Delete);
         if files.is_empty() {
             return Ok(());
         }
         self.ask_about_system(&files)?;
-        let mut paths = files.into_iter().map(|file| file.path).collect();
-        self.hide(&mut paths);
-        let (checked, _) = self.check_for_bin(&mut paths, true)?;
+        let paths = files.into_iter().map(|file| file.path).collect();
+        let paths = self.hide(paths, |path: &PathBuf| path);
+        let checked = self.check_for_bin(paths, true)?;
+        for (path, why) in checked.failed {
+            self.fail_to_take(&path, why);
+        }
         let mut all = Amount {
-            files: (paths.len() - checked.others.len()) as u64,
+            files: checked.fitting.files().count() as u64,
             bytes: 0,
         };
-        for (_, size, _) in &checked.others {
-            all.files += size.files;
-            all.bytes += size.bytes;
+        for (contents, _) in &checked.others {
+            all.add(contents.size());
         }
         self.start(all);
 
@@ -547,7 +621,8 @@ impl Work<'_> {
             // From here on nothing comes back with Ctrl+Z, and the window must say so
             self.running.set_kind(Kind::Delete);
         }
-        self.delete_all(checked.others.into_iter().map(|(path, ..)| path))
+        let agreed = checked.others.into_iter().map(|(contents, _)| contents);
+        self.delete_all(agreed.collect())
     }
 
     /// Ctrl+A in the results reaches the folders of programs all over the drive.
@@ -578,71 +653,76 @@ impl Work<'_> {
     }
 
     /// Finds out which files can go to the Recycle Bin. Whoever started the job has agreed to lose
-    /// the others. When the rows of these are hidden, they come back while a question is open.
-    fn check_for_bin(
-        &mut self,
-        paths: &mut Vec<PathBuf>,
-        are_hidden: bool,
-    ) -> Done<(Checked, HashSet<PathBuf>)> {
-        let mut for_good = HashSet::new();
+    /// the others, the way they were in the question. When the rows of these are hidden, they come
+    /// back while a question is open.
+    fn check_for_bin(&mut self, mut paths: Vec<PathBuf>, are_hidden: bool) -> Done<Checked> {
+        let mut agreed = HashMap::new();
         // Again after every question, because nobody knows how long the answer took
         loop {
             let mut checked = check_for_bin(paths.clone(), &self.running.progress);
             self.go_on()?;
-            for (path, ..) in checked.others.extract_if(.., |(path, ..)| !is_there(path)) {
-                paths.retain(|other| *other != path);
-                self.fail_to_take(&path, FileError::Gone);
-            }
             let others = checked.others.iter();
-            let new: Vec<_> = others
-                .filter(|(path, ..)| !for_good.contains(path))
-                .collect();
-            if new.is_empty() {
-                return Ok((checked, for_good));
+            let new = others.filter(|(contents, _)| !agreed.contains_key(contents.path()));
+            let questions = questions_for_good(new);
+            if questions.is_empty() {
+                for (contents, _) in &mut checked.others {
+                    if let Some(seen) = agreed.remove(contents.path()) {
+                        *contents = seen;
+                    }
+                }
+                return Ok(checked);
             }
             if are_hidden {
                 self.show(Vec::new(), Vec::new());
             }
-            for question in questions_for_good(new.iter().copied()) {
+            for question in questions {
                 self.ask(question)?;
             }
             if are_hidden {
-                self.hide(paths);
+                paths = self.hide(paths, |path: &PathBuf| path);
             }
-            for_good.extend(new.into_iter().map(|(path, ..)| path.clone()));
+            for (path, contents) in by_path(checked.others) {
+                agreed.entry(path).or_insert(contents);
+            }
         }
     }
 
     fn delete(&mut self, items: Items) -> Done {
-        let files = self.files_to_take(items);
+        let files = self.files_to_take(items, Wish::Delete);
         self.ask_about_system(&files)?;
-        let files = files.into_iter();
-        // Nobody has to agree to lose what isn't there
-        let (mut paths, missing): (Vec<_>, Vec<_>) =
-            files.map(|file| file.path).partition(|path| is_there(path));
-        for path in missing {
-            self.fail_to_take(&path, FileError::Gone);
+        let (mut all, mut seen) = (Amount::default(), Vec::new());
+        for Chosen { path, .. } in files {
+            match Contents::of(&path, &self.running.progress) {
+                Ok(contents) => {
+                    all.add(contents.size());
+                    seen.push(contents);
+                }
+                // Nobody has to agree to lose what isn't there
+                Err(why) => self.fail_to_take(&path, why),
+            }
+            self.go_on()?;
         }
-        if paths.is_empty() {
+        if seen.is_empty() {
             return Ok(());
         }
-        let all = self.amount(paths.iter().map(|path| (&**path, false)))?;
-        let names: Vec<&Path> = paths.iter().map(|path| &**path).collect();
+        let names: Vec<&Path> = seen.iter().map(Contents::path).collect();
         self.ask(Question::ForGood {
             all,
             names: first_names(&names),
             why: ForGood::Wanted,
         })?;
-        self.hide(&mut paths);
+        let seen = self.hide(seen, Contents::path);
         self.start(all);
-        self.delete_all(paths.into_iter())
+        self.delete_all(seen)
     }
 
-    fn delete_all(&mut self, paths: impl Iterator<Item = PathBuf>) -> Done {
-        for path in paths {
-            self.go_on()?;
-            self.running.set_name(name_of(&path));
-            match delete(&path, &self.running.progress) {
+    /// Everything that somebody has agreed to lose.
+    fn delete_all(&mut self, files: Vec<Contents>) -> Done {
+        let paths = files.iter().map(|contents| contents.path().to_owned());
+        let paths: Vec<_> = paths.collect();
+        let deleted = delete_files(files, &self.running.progress);
+        for (path, deleted) in paths.into_iter().zip(deleted) {
+            match deleted {
                 Ok(()) => self.gone.push(path),
                 Err(why) => self.fail_to_take(&path, why),
             }
@@ -659,13 +739,17 @@ impl Work<'_> {
             self.fail(&from, FileError::BadName);
             return Ok(());
         }
+        self.wait_for_others([&*from].into_iter());
+        if !self.may_take(&from) {
+            return Ok(());
+        }
         let coming = details(&from).map(|listed| Coming {
             path: to.clone(),
             listed,
         });
         self.show(vec![from.clone()], coming.into_iter().collect());
         match rename(&from, &to) {
-            Ok(()) => {
+            Ok(to) => {
                 self.gone.push(from.clone());
                 self.has_made(to.clone());
                 let at_once = true;
@@ -690,7 +774,7 @@ impl Work<'_> {
                 false => make_file(&path),
             };
             match made {
-                Ok(()) => {
+                Ok(path) => {
                     self.events.push(Event::Made(path.clone()));
                     self.has_made(path);
                     return Ok(());
@@ -712,22 +796,22 @@ impl Work<'_> {
     fn undo(&mut self) -> Done {
         let shared = self.shared.clone();
         let _only_this_one = lock(&shared.undoing);
-        let last = lock(&shared.done).last().map(|(job, _)| *job);
-        if shared.is_newer_going(last.unwrap_or_default()) {
+        let last = lock(&shared.done).last().map(|group| group.job);
+        if shared.is_going_since(last.unwrap_or_default(), self.running.id) {
             self.fail_as(Path::new(""), Reason::StillGoing);
             return Ok(());
         }
-        let Some((job, mut events)) = lock(&shared.done).pop() else {
+        let last = lock(&shared.done).pop();
+        let Some(Group { began, job, events }) = last else {
             return Ok(());
         };
-        // These come back, and whoever takes them away after that must hear when one is missing
-        lock(&shared.gone).clear();
-        let mut left = Vec::new();
+        shared.forget_taken();
+        let (mut events, mut left) = (events, Vec::new());
         let done = self.take_back(&mut events, &mut left);
         left.extend(events.into_iter().rev());
         left.reverse();
         self.events = left;
-        self.remember(job);
+        self.remember(job, began);
         done
     }
 
@@ -737,14 +821,16 @@ impl Work<'_> {
             Event::Made(path) if is_there(path) => Some(path.clone()),
             _ => None,
         });
-        let (_, for_good) = self.check_for_bin(&mut made.collect(), false)?;
+        let agreed = self.check_for_bin(made.collect(), false)?.others;
+        let mut agreed = by_path(agreed);
         self.show_taken_back(events);
         let sizes = events.iter().map(|event| match event {
-            Event::Moved(Move { to, at_once, .. }) => (&**to, *at_once),
-            Event::Made(path) | Event::Removed(path) => (&**path, true),
-            Event::Recycled { path, .. } => (&**path, true),
+            Event::Moved(Move { to, at_once, .. }) => (&**to, at_once.then_some(0)),
+            Event::Made(path) | Event::Recycled { path, .. } => (&**path, Some(0)),
+            Event::Removed { folder, .. } => (&**folder, Some(0)),
         });
-        self.start(self.amount(sizes)?);
+        let all = self.amount(sizes)?;
+        self.start(all);
 
         while let Some(last) = events.last() {
             self.go_on()?;
@@ -758,16 +844,13 @@ impl Work<'_> {
                     Event::Made(path) => made.push(path),
                     Event::Moved(one) => moved.push(one),
                     Event::Recycled { path, bin } => binned.push((path, bin)),
-                    Event::Removed(folder) => self.make_again(folder, left),
+                    Event::Removed { folder, attributes } => {
+                        self.make_again(folder, attributes, left);
+                    }
                 }
             }
-            // Windows needs a moment for its engine, also when there is nothing to do
-            if !made.is_empty() {
-                self.take_away(made, &for_good, left);
-            }
-            if !binned.is_empty() {
-                self.take_out(binned, left);
-            }
+            self.take_away(made, &mut agreed, left);
+            self.take_out(binned, left);
             self.move_back(moved, left);
         }
         self.go_on()
@@ -786,7 +869,7 @@ impl Work<'_> {
                     (&**to, from)
                 }
                 Event::Recycled { path, bin } => (bin.place(), path),
-                Event::Removed(_) => continue,
+                Event::Removed { .. } => continue,
             };
             back.extend(details(now).map(|listed| Coming {
                 path: old.clone(),
@@ -800,22 +883,25 @@ impl Work<'_> {
     fn take_away(
         &mut self,
         made: Vec<PathBuf>,
-        for_good: &HashSet<PathBuf>,
+        agreed: &mut HashMap<PathBuf, Contents>,
         left: &mut Vec<Event>,
     ) {
         let (made, gone): (Vec<_>, Vec<_>) = made.into_iter().partition(|path| is_there(path));
         self.gone.extend(gone);
-        let (deleted, binned): (Vec<_>, Vec<_>) =
-            made.into_iter().partition(|path| for_good.contains(path));
-        let mut done = Vec::new();
-        for path in deleted {
-            let deleted = delete(&path, &self.running.progress);
-            done.push((path, deleted));
-        }
+        let (for_good, binned): (Vec<_>, Vec<_>) =
+            made.into_iter().partition(|path| agreed.contains_key(path));
+        let seen = for_good.iter().filter_map(|path| agreed.remove(path));
+        let deleted = delete_files(seen.collect(), &self.running.progress);
+        let mut done: Vec<_> = for_good.into_iter().zip(deleted).collect();
         // After a stop the check would leave files out without a word
-        let checked = check_for_bin(binned, &Progress::default());
+        let checked = check_for_bin(binned, &self.running.progress.alone());
         let others = checked.others.into_iter();
-        done.extend(others.map(|(path, _, why)| (path, Err(no_longer(why)))));
+        done.extend(others.map(|(contents, why)| {
+            let path = contents.path().to_owned();
+            (path, Err(no_longer(why)))
+        }));
+        let failed = checked.failed.into_iter();
+        done.extend(failed.map(|(path, why)| (path, Err(why))));
         let binned = self.to_bin(checked.fitting, &self.running.progress);
         done.extend(binned.into_iter().map(|(path, bin)| (path, bin.map(drop))));
         for (path, done) in done {
@@ -871,8 +957,8 @@ impl Work<'_> {
             match place {
                 None => left.push(Event::Moved(one)),
                 Some(place) if is_renamed => {
-                    let renamed = rename(&one.to, &place).map(|()| Moved {
-                        to: place.clone(),
+                    let renamed = rename(&one.to, &place).map(|to| Arrived {
+                        to,
                         left_out: Vec::new(),
                     });
                     self.has_moved_back(one, &place, renamed, left);
@@ -888,10 +974,6 @@ impl Work<'_> {
     }
 
     fn move_together(&mut self, moved: Vec<(Move, PathBuf)>, left: &mut Vec<Event>) {
-        let Some((first, _)) = moved.first() else {
-            return;
-        };
-        self.running.set_name(name_of(&first.to));
         let paths = moved
             .iter()
             .map(|(one, place)| (one.to.clone(), place.clone()));
@@ -905,16 +987,16 @@ impl Work<'_> {
         &mut self,
         one: Move,
         place: &Path,
-        moved: Result<Moved, FileError>,
+        moved: Result<Arrived, FileError>,
         left: &mut Vec<Event>,
     ) {
         match moved {
-            Ok(Moved { to, left_out }) if left_out.is_empty() => {
+            Ok(Arrived { to, left_out }) if left_out.is_empty() => {
                 self.gone.push(one.to);
                 self.has_made(to);
             }
             // It was only copied. The next Ctrl+Z begins with taking away that copy
-            Ok(Moved { to, left_out }) => {
+            Ok(Arrived { to, left_out }) => {
                 self.fail_all(left_out);
                 left.push(Event::Made(to));
                 left.push(Event::Moved(one));
@@ -959,12 +1041,16 @@ impl Work<'_> {
         }
     }
 
-    fn make_again(&mut self, folder: PathBuf, left: &mut Vec<Event>) {
-        match make_way(&folder) {
+    fn make_again(&mut self, folder: PathBuf, attributes: u32, left: &mut Vec<Event>) {
+        let made = match is_there(&folder) {
+            true => Ok(()),
+            false => make_way(&folder).and_then(|()| set_attributes(&folder, attributes)),
+        };
+        match made {
             Ok(()) => self.has_made(folder),
             Err(why) => {
                 self.fail(&folder, why);
-                left.push(Event::Removed(folder));
+                left.push(Event::Removed { folder, attributes });
             }
         }
     }
@@ -978,7 +1064,14 @@ fn make_way(folder: &Path) -> Result<(), FileError> {
     if let Some(above) = folder.parent() {
         make_way(above)?;
     }
-    make_folder(folder)
+    make_folder(folder).map(drop)
+}
+
+fn by_path(files: Vec<(Contents, NoBin)>) -> HashMap<PathBuf, Contents> {
+    let files = files.into_iter();
+    files
+        .map(|(contents, _)| (contents.path().to_owned(), contents))
+        .collect()
 }
 
 /// Nothing else may come to a place that one of these goes back to.
@@ -1030,27 +1123,29 @@ fn first_names(paths: &[&Path]) -> Vec<String> {
     first.chain(has_more.then(|| "…".to_owned())).collect()
 }
 
-type Unfit = (PathBuf, Measured, NoBin);
-
 /// One question for every reason that there is.
-pub fn questions_for_good<'a>(files: impl Iterator<Item = &'a Unfit> + Clone) -> Vec<Question> {
+pub fn questions_for_good<'a>(
+    files: impl Iterator<Item = &'a (Contents, NoBin)> + Clone,
+) -> Vec<Question> {
     let reasons = [
         (NoBin::TooLarge, ForGood::TooLarge),
         (NoBin::BadPath, ForGood::BadPath),
+        (NoBin::Unread, ForGood::Unread),
         (NoBin::NoBin, ForGood::NoBin),
     ];
-    let questions = reasons.into_iter().map(|(reason, why)| {
-        let these = files.clone().filter(|(_, _, other)| *other == reason);
-        let paths: Vec<&Path> = these.clone().map(|(path, ..)| &**path).collect();
-        let all = Amount {
-            files: these.clone().map(|(_, size, _)| size.files).sum(),
-            bytes: these.map(|(_, size, _)| size.bytes).sum(),
-        };
-        let names = first_names(&paths);
-        Question::ForGood { all, names, why }
-    });
-    let is_needed = |question: &Question| matches!(question, Question::ForGood { names, .. } if !names.is_empty());
-    questions.filter(is_needed).collect()
+    let mut questions = Vec::new();
+    for (reason, why) in reasons {
+        let (mut all, mut paths) = (Amount::default(), Vec::new());
+        for (contents, _) in files.clone().filter(|(_, other)| *other == reason) {
+            all.add(contents.size());
+            paths.push(contents.path());
+        }
+        if !paths.is_empty() {
+            let names = first_names(&paths);
+            questions.push(Question::ForGood { all, names, why });
+        }
+    }
+    questions
 }
 
 /// A file doesn't fit in the Recycle Bin any more, after nobody was asked about it. The next try
@@ -1059,13 +1154,14 @@ fn no_longer(why: NoBin) -> FileError {
     match why {
         NoBin::TooLarge => FileError::Full,
         NoBin::BadPath => FileError::BadName,
-        NoBin::NoBin => FileError::Forbidden,
+        NoBin::Unread | NoBin::NoBin => FileError::Forbidden,
     }
 }
 
-impl From<Measured> for Amount {
-    fn from(Measured { files, bytes, .. }: Measured) -> Self {
-        Self { files, bytes }
+impl Amount {
+    fn add(&mut self, size: Measured) {
+        self.files += size.files;
+        self.bytes += size.bytes;
     }
 }
 
@@ -1079,6 +1175,7 @@ impl From<FileError> for Reason {
             FileError::Exists => Self::Exists,
             FileError::IntoItself => Self::IntoItself,
             FileError::BadName => Self::BadName,
+            FileError::Changed => Self::Changed,
             FileError::Stopped | FileError::Windows(_) => Self::Refused(why.to_string()),
         }
     }

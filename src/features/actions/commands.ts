@@ -107,7 +107,7 @@ export function commands({
       pane.tell((text) => text.tooManyToOpen(MOST_TO_OPEN));
     } else {
       const rows = await pane.list.chosen();
-      if (rows) await tabs.openAll(await api.chosenRows(rows, MOST_TO_OPEN));
+      if (rows) await tabs.openAll(await api.chosenRows(rows, MOST_TO_OPEN), where);
     }
   };
 

@@ -6,6 +6,7 @@ import type { Job } from "../../lib/rust/Job";
 import type { Kind } from "../../lib/rust/Kind";
 import type { Outcome } from "../../lib/rust/Outcome";
 import type { Question } from "../../lib/rust/Question";
+import type { Reason } from "../../lib/rust/Reason";
 import { Store } from "../../lib/store";
 import type { Text } from "../../locales/en";
 import { isSearch, type List } from "../browse/list";
@@ -49,16 +50,22 @@ type ActionsView = {
   asked: Asked | null;
 };
 
-/** What was left out, and why. */
+/** What was left out, and why. Each of the others has a line of its own. */
 function whatFailed(text: Text, kind: Kind, { failed, failures }: Outcome) {
-  const [first] = failed;
+  const [first, ...others] = failed;
   if (!first) return "";
+  const say = (why: Reason) =>
+    typeof why === "object" ? text.windowsSays(why.refused) : text.reasons[why];
   const { name, reason } = first;
-  const why = typeof reason === "object" ? text.windowsSays(reason.refused) : text.reasons[reason];
   // It is about the folder that everything should go to, or about the job itself
-  if (name === "") return reason === "gone" ? text.goneFolder : why;
-  const others = failures > 1 ? [text.othersFailed(failures - 1)] : [];
-  return [text.notDone[kind](name), why, ...others].join(" ");
+  if (name === "") return reason === "gone" ? text.goneFolder : say(reason);
+  const many = failures > 1 ? [text.othersFailed(failures - 1)] : [];
+  const unnamed = failures - failed.length;
+  return [
+    [text.notDone[kind](name), say(reason), ...many].join(" "),
+    ...others.map(({ name, reason }) => `${name}: ${say(reason)}`),
+    ...(others.length > 0 && unnamed > 0 ? [text.andMore(unnamed)] : []),
+  ].join("\n");
 }
 
 /** Everything that is done to files. Rust does it, and this follows how far it is. */

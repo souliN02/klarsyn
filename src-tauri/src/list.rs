@@ -9,7 +9,7 @@ use std::{
     path::Path,
 };
 
-use klarsyn_core::fold_name;
+use klarsyn_core::{fold_name, is_in_system_folder};
 use klarsyn_winfs::{Listed, sort_key};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -279,9 +279,14 @@ impl List {
 
     /// The files behind these rows, from top to bottom.
     pub fn chosen(&self, folder: &Path, rows: &Rows) -> Vec<Chosen> {
-        let chosen = self.selected(rows).map(|file| Chosen {
-            path: folder.join(&file.named.listed.name),
-            in_system_folder: file.named.in_system_folder,
+        let chosen = self.selected(rows).map(|file| {
+            let Listed { name, .. } = &file.named.listed;
+            Chosen {
+                path: folder.join(name),
+                // Not by its place in the list, because an exact match is always at the top. In a
+                // folder the names have no path, and whoever has opened that knows where they are
+                in_system_folder: is_in_system_folder(name, file.named.listed.is_folder()),
+            }
         });
         chosen.collect()
     }

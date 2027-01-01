@@ -11,7 +11,7 @@ use std::{
     process::Command,
 };
 
-use klarsyn_winfs::{FileError, LeftOut, Progress, copy, is_same_drive, measure, move_files};
+use klarsyn_winfs::{FileError, LeftOut, Progress, copy_files, is_same_drive, measure, move_files};
 use testing::*;
 
 /// A drive of 64 MB without a letter. It is a folder in the sandbox.
@@ -96,7 +96,7 @@ fn files_are_safe_on_their_way_to_another_drive() {
     write(&folder.join("x".repeat(150)).join("y".repeat(150)), "deep");
     write(&outside.join("keep.txt"), "keep");
     junction(&folder.join("link"), &outside);
-    set_attributes(&folder.join("a.txt"), &["+r", "+h"]);
+    attrib(&folder.join("a.txt"), &["+r", "+h"]);
     let (before, beside) = (tree(&folder), tree(&outside));
     let all = measure(&folder, &none);
     let progress = Progress::default();
@@ -135,8 +135,9 @@ fn files_are_safe_on_their_way_to_another_drive() {
     );
     write(&small, "small");
     File::create(&large).unwrap().set_len(100 << 20).unwrap();
+    let copied = copy_files(&[(large.clone(), there.join("large.bin"))], &none).remove(0);
     for done in [
-        copy(&large, &there.join("large.bin"), &none),
+        copied.map(|copied| copied.left_out),
         move_one(&large, &there.join("large.bin"), &none),
     ] {
         assert!(matches!(done, Err(FileError::Full)), "{done:?}");

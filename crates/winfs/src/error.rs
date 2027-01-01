@@ -6,11 +6,11 @@ use windows::{
     Win32::{
         Foundation::{
             E_ABORT, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_BAD_PATHNAME,
-            ERROR_CANCELLED, ERROR_DISK_FULL, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND,
-            ERROR_FILENAME_EXCED_RANGE, ERROR_HANDLE_DISK_FULL, ERROR_INVALID_NAME,
-            ERROR_LOCK_VIOLATION, ERROR_PATH_NOT_FOUND, ERROR_PRIVILEGE_NOT_HELD,
-            ERROR_REQUEST_ABORTED, ERROR_SHARING_VIOLATION, ERROR_USER_MAPPED_FILE,
-            ERROR_WRITE_PROTECT, WIN32_ERROR,
+            ERROR_CANCELLED, ERROR_DIR_NOT_EMPTY, ERROR_DISK_FULL, ERROR_FILE_EXISTS,
+            ERROR_FILE_NOT_FOUND, ERROR_FILENAME_EXCED_RANGE, ERROR_HANDLE_DISK_FULL,
+            ERROR_INVALID_NAME, ERROR_LOCK_VIOLATION, ERROR_PATH_NOT_FOUND,
+            ERROR_PRIVILEGE_NOT_HELD, ERROR_REQUEST_ABORTED, ERROR_SHARING_VIOLATION,
+            ERROR_USER_MAPPED_FILE, ERROR_WRITE_PROTECT, WIN32_ERROR,
         },
         UI::Shell::{
             COPYENGINE_E_ACCESS_DENIED_DEST, COPYENGINE_E_ACCESS_DENIED_SRC,
@@ -46,6 +46,9 @@ pub enum FileError {
     IntoItself,
     #[error("Windows doesn't allow this name")]
     BadName,
+    /// It isn't the file that somebody has seen, or there is something new in the folder.
+    #[error("it was changed in the meantime")]
+    Changed,
     #[error("it was stopped")]
     Stopped,
     #[error(transparent)]
@@ -62,6 +65,7 @@ impl From<io::Error> for FileError {
             ERROR_DISK_FULL | ERROR_HANDLE_DISK_FULL => Self::Full,
             ERROR_FILE_EXISTS | ERROR_ALREADY_EXISTS => Self::Exists,
             ERROR_INVALID_NAME | ERROR_BAD_PATHNAME | ERROR_FILENAME_EXCED_RANGE => Self::BadName,
+            ERROR_DIR_NOT_EMPTY => Self::Changed,
             ERROR_REQUEST_ABORTED | ERROR_CANCELLED => Self::Stopped,
             _ => match HRESULT(code) {
                 COPYENGINE_E_SHARING_VIOLATION_SRC | COPYENGINE_E_SHARING_VIOLATION_DEST => {

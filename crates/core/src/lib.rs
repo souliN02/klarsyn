@@ -10,7 +10,7 @@ mod save;
 mod search;
 
 pub use fold::{ascii_spellings, fold_name};
-pub use index::{Details, Full, Index, Name, Position, ROOT, record_number};
+pub use index::{Details, Full, Index, Name, Position, ROOT, is_in_system_folder, record_number};
 pub use names::{is_allowed, next_name};
 pub use query::Query;
 pub use save::LoadError;

@@ -152,6 +152,7 @@ export const en = {
     wanted: "",
     too_large: "There isn't room for that much in the Recycle Bin.",
     bad_path: "The Recycle Bin can't keep such a name, or such a long path.",
+    unread: "Windows won't show everything in it, so nobody knows if it fits in the Recycle Bin.",
     no_bin: "This drive has no Recycle Bin.",
   } satisfies Record<ForGood, string>,
   deletePermanently: "Delete permanently",
@@ -204,12 +205,19 @@ export const en = {
     into_itself: "A folder can't be put into itself. Choose another folder.",
     still_going:
       "The last action is still going on. Wait until it is done, or stop it at the bottom right.",
+    busy: "Klarsyn isn't done with it yet. Wait until the last action is done, and try again.",
+    changed: "It was changed in the meantime, so it was left alone. Look at it and try again.",
+    only_copied: "It was copied, but the original is still there too.",
+    not_on_disk:
+      "What was copied isn't a file on a drive. If it is in a zip file, unpack that first.",
     bad_name:
       "Windows doesn't allow that name. Leave out \\ / : * ? \" < > | and a dot at the end, or choose another one.",
   } satisfies Record<Exclude<Reason, object>, string>,
   windowsSays: (reason: string) => `Windows says: ${reason}`,
   othersFailed: (count: number) =>
     count === 1 ? "1 other was left out too." : `${count} others were left out too.`,
+  showThem: "Show them",
+  andMore: (count: number) => `And ${count} more.`,
 
   gone: (name: string) => `"${name}" isn't there any more. It was moved, renamed or deleted.`,
   tooLong: (name: string) =>

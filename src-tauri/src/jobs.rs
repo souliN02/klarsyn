@@ -20,6 +20,7 @@ use crate::{
     drag::Drag,
     lists::{Chosen, Lists},
     overlay::Overlay,
+    plan::name_of,
     work::{Event, Stopped, Work},
 };
 
@@ -47,20 +48,41 @@ pub struct Jobs(Arc<Shared>);
 
 pub struct Shared {
     known: Mutex<Known>,
-    /// What was done, with the number of the job and one group for every action. The last one is
-    /// undone first.
-    pub done: Mutex<Vec<(u32, Vec<Event>)>>,
+    /// What was done. The last group is undone first.
+    pub done: Mutex<Vec<Group>>,
     /// Only one action is undone at a time, because each of them needs the files to be where the one
     /// before it has left them.
     pub undoing: Mutex<()>,
     /// Only one job at a time looks which files still have a row, and then hides them.
     pub hiding: Mutex<()>,
-    /// What the jobs of the last seconds have taken away.
-    pub gone: Mutex<Vec<(Instant, HashSet<PathBuf>)>>,
+    taken: Mutex<Vec<Taken>>,
     pub overlay: Arc<Overlay>,
     /// Everything that was put in the Recycle Bin, so a test can take it out again.
     #[cfg(test)]
     pub binned: Mutex<Vec<klarsyn_winfs::Binned>>,
+}
+
+/// Everything that one action has done.
+pub struct Group {
+    pub began: Instant,
+    pub job: u32,
+    pub events: Vec<Event>,
+}
+
+/// Why a job takes files away. Somebody who presses a key twice wants the same with the same files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Wish {
+    Delete,
+    Move(PathBuf),
+}
+
+/// What a job takes away, or has taken away a moment ago.
+struct Taken {
+    job: u32,
+    wish: Wish,
+    files: HashSet<PathBuf>,
+    /// When the job was done.
+    since: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -127,13 +149,6 @@ impl Running {
         self.changed.notify_all();
     }
 
-    /// Says which file the job is busy with.
-    pub fn set_name(&self, now_at: String) {
-        if let Stage::Working { name, .. } = &mut lock(&self.now).stage {
-            *name = now_at;
-        }
-    }
-
     /// Waits for an answer, however long that takes. The second part says whether it also counts for
     /// the rest.
     pub fn wait_for_answer(&self) -> Result<(Answer, bool), Stopped> {
@@ -182,13 +197,14 @@ impl Running {
         let mut now = lock(&self.now);
         now.is_seen = true;
         let mut stage = now.stage.clone();
-        if let Stage::Working { done, all, .. } = &mut stage {
+        if let Stage::Working { done, all, name } = &mut stage {
             // The engine counts more than `all` when it does a whole folder in one step
             let (files, bytes) = self.progress.done();
             *done = Amount {
                 files: files.min(all.files),
                 bytes: bytes.min(all.bytes),
             };
+            *name = name_of(&self.progress.place());
         }
         Job {
             id: self.id,
@@ -222,26 +238,62 @@ fn fits(question: &Question, answer: Answer) -> bool {
 }
 
 impl Shared {
-    /// Whether a job that was started after this one isn't done yet. Whoever presses Ctrl+Z means the
-    /// last thing they did, and may not lose what they did before it.
-    pub fn is_newer_going(&self, job: u32) -> bool {
+    /// Whether a job that was started between these two isn't done yet. Whoever presses Ctrl+Z means
+    /// the last thing they did, and may not lose what they did before it.
+    pub fn is_going_since(&self, last: u32, undo: u32) -> bool {
         let known = lock(&self.known);
-        let mut newer = known.jobs.iter().filter(|other| other.id > job);
-        newer.any(|other| other.kind() != Kind::Undo && !other.is_over())
+        let is_between = |job: &&Arc<Running>| last < job.id && job.id < undo;
+        let mut between = known.jobs.iter().filter(is_between);
+        between.any(|job| job.kind() != Kind::Undo && !job.is_over())
     }
 
-    pub fn has_taken(&self, files: &[PathBuf]) {
-        let mut gone = lock(&self.gone);
-        gone.retain(|(since, _)| since.elapsed() < JUST_NOW);
-        gone.push((Instant::now(), files.iter().cloned().collect()));
+    /// A job is going to take these away. That counts instead of what it has said before.
+    pub fn takes(&self, job: u32, wish: &Wish, files: &[PathBuf]) {
+        let mut taken = lock(&self.taken);
+        taken.retain(|one| one.job != job);
+        taken.push(Taken {
+            job,
+            wish: wish.clone(),
+            files: files.iter().cloned().collect(),
+            since: None,
+        });
     }
 
-    /// Whether a job has taken this away a moment ago, alone or with the folder it was in.
-    pub fn has_just_gone(&self, path: &Path) -> bool {
-        let gone = lock(&self.gone);
-        let gone = gone.iter().filter(|(since, _)| since.elapsed() < JUST_NOW);
-        let mut gone = gone.map(|(_, files)| files);
-        gone.any(|files| path.ancestors().any(|above| files.contains(above)))
+    /// The job is done, and these are really gone.
+    pub fn has_taken(&self, job: u32, files: &[PathBuf]) {
+        let mut taken = lock(&self.taken);
+        taken.retain(|one| one.since.is_none_or(|since| since.elapsed() < JUST_NOW));
+        if let Some(one) = taken.iter_mut().find(|one| one.job == job) {
+            one.files = files.iter().cloned().collect();
+            one.since = Some(Instant::now());
+        }
+    }
+
+    /// Undo brings files back, and whoever takes them away after that must hear when one is missing.
+    pub fn forget_taken(&self) {
+        lock(&self.taken).retain(|one| one.since.is_none());
+    }
+
+    /// Whether another job than this one takes a file away for the same reason, or also whether one
+    /// has just done that. What is in a deleted folder is deleted too, but what has moved with its
+    /// folder isn't where somebody wants it now.
+    pub fn is_taken(&self, path: &Path, wish: &Wish, job: u32, or_was: bool) -> bool {
+        let is_now = |since: Option<Instant>| match since {
+            Some(since) => or_was && since.elapsed() < JUST_NOW,
+            None => true,
+        };
+        let taken = lock(&self.taken);
+        let same = taken
+            .iter()
+            .filter(|one| one.job != job && one.wish == *wish);
+        { same }.any(|one| {
+            let has = |path: &Path| one.files.contains(path);
+            is_now(one.since)
+                && match wish {
+                    Wish::Delete => path.ancestors().any(has),
+                    Wish::Move(_) => has(path),
+                }
+        })
     }
 
     /// Shows the window again when a job has something to tell, and ends the program after the last
@@ -267,7 +319,7 @@ impl Jobs {
             done: Mutex::default(),
             undoing: Mutex::default(),
             hiding: Mutex::default(),
-            gone: Mutex::default(),
+            taken: Mutex::default(),
             overlay,
             #[cfg(test)]
             binned: Mutex::default(),
@@ -493,12 +545,13 @@ mod tests {
         time::{SystemTime, UNIX_EPOCH},
     };
 
-    use klarsyn_winfs::{Binned, LeftOut, Moved, NoBin};
+    use klarsyn_winfs::{Arrived, Binned, Contents, LeftOut, NoBin, exactly};
 
     use super::*;
     use crate::{
         actions::{Failed, Outcome},
-        plan::{exactly, is_there},
+        list::Named,
+        plan::is_there,
     };
 
     /// The app around the jobs, without a window and with a clipboard of its own.
@@ -726,16 +779,30 @@ mod tests {
             if let Stage::Done(outcome) = job.stage {
                 return outcome;
             }
-            let running = self.jobs.get(job.id).unwrap();
+            self.end_of(&self.jobs.get(job.id).unwrap())
+        }
+
+        fn end_of(&self, running: &Running) -> Outcome {
             let start = Instant::now();
             while !running.is_over() {
-                assert!(start.elapsed() < Duration::from_secs(20), "{job:?}");
+                assert!(start.elapsed() < Duration::from_secs(20));
                 thread::sleep(Duration::from_millis(1));
             }
             match running.tell().stage {
                 Stage::Done(outcome) => outcome,
                 other => panic!("{other:?}"),
             }
+        }
+
+        /// Waits until the job is busy with its first files.
+        fn begun(&self, job: Job) -> Arc<Running> {
+            let running = self.jobs.get(job.id).unwrap();
+            let start = Instant::now();
+            while running.progress.done() == (0, 0) {
+                assert!(start.elapsed() < Duration::from_secs(20));
+                thread::yield_now();
+            }
+            running
         }
 
         fn question(&self, job: Job) -> (u32, Question) {
@@ -785,6 +852,14 @@ mod tests {
                 format!("{} {} {names:?} {why:?}", all.files, all.bytes)
             }
             Question::SystemFiles { files, names } => format!("{files} {names:?}"),
+        }
+    }
+
+    /// All went well and nothing is new, such as after deleting something.
+    fn undoable() -> Outcome {
+        Outcome {
+            can_undo: true,
+            ..Outcome::default()
         }
     }
 
@@ -947,8 +1022,7 @@ mod tests {
         desk.undo();
         assert_eq!(desk.lines(), before);
 
-        let outcome = desk.end(desk.recycle(&nested));
-        assert_eq!(outcome, Outcome::default());
+        assert_eq!(desk.end(desk.recycle(&nested)), undoable());
         assert_eq!(desk.lines(), ["into\\"]);
         desk.undo();
         assert_eq!(desk.lines(), before);
@@ -1072,7 +1146,18 @@ mod tests {
             "jobs-gone",
             &["a", "b", "c", r"f\d", r"f\e", r"to\f\g", "h"],
         );
-        let is_gone = |path: &str| desk.jobs.0.has_just_gone(&desk.at(path));
+        let is_gone = |path: &str| {
+            let mut file = Named {
+                listed: klarsyn_winfs::details(&desk.folder).unwrap(),
+                shown: None,
+                in_system_folder: false,
+                is_going: false,
+                is_pending: false,
+            };
+            file.listed.name = desk.at(path).display().to_string();
+            desk.jobs.0.overlay.now().mark_result(&mut file, false);
+            file.is_going
+        };
         let held = hold(&desk.at("b"));
         desk.end(desk.recycle(&["a", "b"]));
         desk.end(desk.shift(&["f", "b"], "to"));
@@ -1100,10 +1185,10 @@ mod tests {
         let before = desk.lines();
         let (app, running) = (desk.around.clone(), desk.jobs.add(Kind::Copy));
         running.stop();
-        let mut work = Work::new(desk.jobs.0.clone(), running, &app);
+        let mut work = Work::new(desk.jobs.0.clone(), running.clone(), &app);
         let put = desk.put(r"from\x", "x", crate::plan::Way::Copy);
-        work.replace(put, desk.at("x"), &HashSet::new());
-        work.remember(0);
+        assert!(!work.replace(put, desk.at("x"), None));
+        assert!(finish(&desk, work, &running).was_stopped);
         assert_eq!(desk.lines(), before);
         assert!(lock(&desk.jobs.0.done).is_empty());
         assert_eq!(lock(&desk.jobs.0.binned).len(), 1);
@@ -1235,25 +1320,25 @@ mod tests {
         use crate::plan::Way::MoveByCopying;
         let desk = Desk::new("jobs-half", &[r"f\x", r"to\f\x", "g", r"to\g"]);
         let (app, running) = (desk.around.clone(), desk.jobs.add(Kind::Move));
-        let mut work = Work::new(desk.jobs.0.clone(), running, &app);
+        let mut work = Work::new(desk.jobs.0.clone(), running.clone(), &app);
         let left_out = LeftOut {
             path: desk.at(r"f\open.txt"),
             why: FileError::InUse,
         };
-        let moved = Ok(Moved {
+        let moved = Ok(Arrived {
             to: desk.at(r"to\f"),
             left_out: vec![left_out],
         });
         // The original is whole, so undo only takes the copy away
-        assert!(work.has_moved(desk.put("f", r"to\f", MoveByCopying), moved));
+        assert!(work.has_arrived(desk.put("f", r"to\f", MoveByCopying), moved));
         // The original can be gone in part, so undo brings the copy back
-        assert!(work.has_moved(desk.put("g", r"to\g", MoveByCopying), Err(FileError::InUse)));
+        assert!(work.has_arrived(desk.put("g", r"to\g", MoveByCopying), Err(FileError::InUse)));
         // Somebody else's file
-        assert!(!work.has_moved(
+        assert!(!work.has_arrived(
             desk.put("g", r"to\g", MoveByCopying),
             Err(FileError::Exists)
         ));
-        work.remember(0);
+        finish(&desk, work, &running);
         assert_eq!(desk.undo().failures, 0);
         assert_eq!(desk.lines(), [r"f\", r"f\x", r"g", r"g (2)=to\g", r"to\"]);
     }
@@ -1438,7 +1523,7 @@ mod tests {
         assert_eq!(desk.lines(), before);
 
         let (_, outcome) = desk.answer_all(desk.recycle(&all), &[(GoOn, false)]);
-        assert_eq!(outcome, Outcome::default());
+        assert_eq!(outcome, undoable());
         assert!(desk.lines().is_empty());
         // Only the one in the bin can come back
         assert_eq!(desk.undo().made, [desk.at("a.txt")]);
@@ -1447,20 +1532,24 @@ mod tests {
 
     #[test]
     fn every_reason_has_a_question_of_its_own() {
-        let size = |files, bytes| klarsyn_winfs::Measured {
-            files,
-            bytes,
-            fits: true,
-        };
-        let others = [
-            (PathBuf::from(r"C:\big"), size(1, 7), NoBin::TooLarge),
-            (PathBuf::from(r"C:\stick"), size(2, 0), NoBin::NoBin),
-            (PathBuf::from(r"C:\large"), size(3, 5), NoBin::TooLarge),
-        ];
+        use NoBin::{BadPath, NoBin as None, TooLarge, Unread};
+        let desk = Desk::new(
+            "jobs-reasons",
+            &["big", r"stick\sub\", r"large\a", "secret"],
+        );
+        let others = [("big", TooLarge), ("stick", None), ("large", TooLarge)];
+        let others = others.into_iter().chain([("secret", Unread)]);
+        let others = others.map(|(name, why)| {
+            let contents = Contents::of(&desk.at(name), &Progress::default());
+            (contents.unwrap(), why)
+        });
+        let others: Vec<_> = others.collect();
+        assert!(others.iter().all(|(_, why)| *why != BadPath));
         let asked = crate::work::questions_for_good(others.iter());
         let asked: Vec<String> = asked.iter().map(short).collect();
         let expected = [
-            r#"4 12 ["big", "large"] TooLarge"#,
+            r#"3 10 ["big", "large"] TooLarge"#,
+            r#"1 6 ["secret"] Unread"#,
             r#"2 0 ["stick"] NoBin"#,
         ];
         assert_eq!(asked, expected);
@@ -1828,9 +1917,9 @@ mod tests {
     fn a_missing_folder_or_file_is_refused() {
         let desk = Desk::new("jobs-refused", &["a"]);
         let outcome = desk.end(desk.shift(&["a"], "missing"));
-        assert_eq!(reasons(&outcome), [("missing", &Reason::Gone)]);
+        assert_eq!(reasons(&outcome), [("", &Reason::Gone)]);
         let outcome = desk.end(desk.copy(&["a"], "a"));
-        assert_eq!(reasons(&outcome), [("a", &Reason::Gone)]);
+        assert_eq!(reasons(&outcome), [("", &Reason::Gone)]);
         let outcome = desk.end(desk.copy(&["nothing", "a"], ""));
         let nothing = Failed {
             name: "nothing".into(),
@@ -1838,6 +1927,659 @@ mod tests {
         };
         assert_eq!((outcome.failed, outcome.failures), (vec![nothing], 1));
         assert_eq!(desk.lines(), ["a", "a (2)=a"]);
+    }
+
+    // Rules that could break without any other test noticing
+
+    /// Whoever doesn't hear of it deletes the original, and then that file is gone.
+    #[test]
+    fn what_was_not_copied_in_a_folder_is_told() {
+        let files = [r"f\open", r"f\x", r"g\sub\y", r"to\g\sub\"];
+        let desk = Desk::new("jobs-left-out", &files);
+        let held = hold(&desk.at(r"f\open"));
+        let outcome = desk.end(desk.copy(&["f"], "to"));
+        drop(held);
+        assert_eq!(reasons(&outcome), [("open", &Reason::InUse)]);
+        assert!(is_there(&desk.at(r"to\f\x")) && !is_there(&desk.at(r"to\f\open")));
+
+        // A folder that nobody can look into, when two folders are put together
+        let mut options = OpenOptions::new();
+        let options = options.read(true).share_mode(0).custom_flags(0x0200_0000); // also for folders
+        let held = options.open(desk.at(r"g\sub")).unwrap();
+        let copied = desk.end(desk.copy(&["g"], "to"));
+        let moved = desk.end(desk.shift(&["g"], "to"));
+        drop(held);
+        for outcome in [copied, moved] {
+            assert_eq!(reasons(&outcome), [("sub", &Reason::InUse)]);
+        }
+        assert!(is_there(&desk.at(r"g\sub\y")));
+    }
+
+    /// What `Work` has heard of until now, as the window would get it.
+    fn finish(desk: &Desk, work: Work, running: &Running) -> Outcome {
+        // There is nothing on the clipboard, so this does nothing else
+        work.run(Action::Paste { into: desk.at("") });
+        match running.tell().stage {
+            Stage::Done(outcome) => outcome,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_move_that_ended_half_way_is_told_and_only_takes_back_its_own_files() {
+        use crate::plan::Way::{Move, MoveByCopying};
+        let files = ["f", "g", "h", "i", r"to\f", r"to\g", r"to\h", r"to\i"];
+        let desk = Desk::new("jobs-half-told", &files);
+        let (app, running) = (desk.around.clone(), desk.jobs.add(Kind::Move));
+        let mut work = Work::new(desk.jobs.0.clone(), running.clone(), &app);
+        let left_out = vec![LeftOut {
+            path: desk.at(r"f\open.txt"),
+            why: FileError::InUse,
+        }];
+        let to = desk.at(r"to\f");
+        let only_copied = Ok(Arrived { to, left_out });
+        work.has_arrived(desk.put("f", r"to\f", MoveByCopying), only_copied);
+        work.has_arrived(desk.put("g", r"to\g", MoveByCopying), Err(FileError::InUse));
+        // On the same drive nothing ends half way, so what is there is somebody else's file
+        assert!(!work.has_arrived(desk.put("h", r"to\h", Move), Err(FileError::InUse)));
+        // And so is this, because another program took the name at the last moment
+        let put = desk.put("i", r"to\i", Move);
+        let to = desk.at(r"to\i (2)");
+        fs::rename(desk.at("i"), &to).unwrap();
+        let left_out = Vec::new();
+        work.has_arrived(put, Ok(Arrived { to, left_out }));
+
+        let outcome = finish(&desk, work, &running);
+        let in_use = ["open.txt", "g", "h"].map(|name| (name, &Reason::InUse));
+        // Or nobody knows that `f` is in both places now
+        assert_eq!(reasons(&outcome)[0], ("f", &Reason::OnlyCopied));
+        assert_eq!(reasons(&outcome)[1..], in_use);
+        assert_eq!(desk.undo().failures, 0);
+        let after = ["f", "g", r"g (2)=to\g", "h", "i", r"to\", r"to\h", r"to\i"];
+        assert_eq!(desk.lines(), after);
+    }
+
+    /// One of them can't go to the Recycle Bin. That says nothing about the others.
+    #[test]
+    fn a_yes_only_counts_for_the_files_in_the_question() {
+        let files = [r"from\a", r"from\new", r"from\x.", "a", "x."];
+        let desk = Desk::new("jobs-yes", &files);
+        let before = desk.lines();
+        let (id, _) = desk.question(desk.copy(&files[..3], ""));
+        let (id, question) = desk.question(desk.answer(id, Replace, true));
+        assert_eq!(short(&question), r#"1 2 ["x."] BadPath"#);
+        assert_eq!(desk.lines(), before, "every question comes first");
+        assert_eq!(desk.end(desk.answer(id, GoOn, false)).failures, 0);
+
+        let (asked, outcome) = desk.answer_all(desk.start(Action::Undo), &[(GoOn, false)]);
+        assert_eq!(asked, [r#"1 7 ["x."] BadPath"#]);
+        assert_eq!(outcome.failures, 0);
+        // The old `a` is back from the bin, and the copies are in it
+        assert_eq!(desk.lines(), before[..5]);
+        assert_eq!(sorted(binned(&desk)), [r"from\a", r"from\new"]);
+    }
+
+    #[test]
+    fn an_old_file_that_nobody_was_asked_about_stays() {
+        let desk = Desk::new("jobs-not-asked", &[r"from\x.", "x."]);
+        let before = desk.lines();
+        let (app, running) = (desk.around.clone(), desk.jobs.add(Kind::Copy));
+        let mut work = Work::new(desk.jobs.0.clone(), running.clone(), &app);
+        let put = desk.put(r"from\x.", "x.", crate::plan::Way::Copy);
+        assert!(!work.replace(put, desk.at("x."), None));
+        let outcome = finish(&desk, work, &running);
+        assert_eq!(reasons(&outcome), [("x.", &Reason::BadName)]);
+        assert_eq!(desk.lines(), before);
+    }
+
+    /// Nobody knows how long an answer takes, and the files can be others by then.
+    #[test]
+    fn files_are_looked_at_again_after_a_question() {
+        let desk = Desk::new("jobs-again", &["dot.", r"g\a"]);
+        let (id, question) = desk.question(desk.recycle(&["dot.", "g"]));
+        assert_eq!(short(&question), r#"1 4 ["dot."] BadPath"#);
+        desk.write(r"g\late.", "late");
+        let before = desk.lines();
+        let (id, question) = desk.question(desk.answer(id, GoOn, false));
+        assert_eq!(short(&question), r#"3 7 ["g"] BadPath"#);
+        let running = desk.jobs.get(id).unwrap();
+        running.stop();
+        assert!(desk.wait_alone(running.tell()).was_stopped);
+        assert_eq!(desk.lines(), before);
+    }
+
+    /// Whoever doesn't want to lose a copy for good can still take everything back later.
+    #[test]
+    fn an_undo_that_was_stopped_can_be_done_again() {
+        let desk = Desk::new("jobs-undo-again", &[r"from\x", r"from\y.", "x"]);
+        let before = desk.lines();
+        let job = desk.copy(&[r"from\x", r"from\y."], "");
+        desk.answer_all(job, &[(Replace, false)]);
+        let after = desk.lines();
+        let (id, _) = desk.question(desk.start(Action::Undo));
+        let running = desk.jobs.get(id).unwrap();
+        running.stop();
+        assert!(desk.wait_alone(running.tell()).was_stopped);
+        assert_eq!(desk.lines(), after);
+        let (asked, outcome) = desk.answer_all(desk.start(Action::Undo), &[(GoOn, false)]);
+        assert_eq!(asked, [r#"1 7 ["y."] BadPath"#]);
+        assert_eq!(outcome.failures, 0);
+        assert_eq!(desk.lines(), before);
+    }
+
+    #[test]
+    fn what_cannot_come_out_of_the_bin_now_comes_out_the_next_time() {
+        let desk = Desk::new("jobs-bin-again", &["a"]);
+        desk.end(desk.recycle(&["a"]));
+        let bin = lock(&desk.jobs.0.binned)[0].clone();
+        let held = hold(&exactly(bin.place()));
+        assert_eq!(reasons(&desk.undo()), [("a", &Reason::InUse)]);
+        drop(held);
+        assert_eq!(desk.undo().made, [desk.at("a")]);
+        assert_eq!(desk.lines(), ["a"]);
+    }
+
+    /// The new file didn't come, and another program has taken the place of the old one.
+    #[test]
+    fn an_old_file_that_cannot_come_back_is_told_and_comes_back_with_undo() {
+        let desk = Desk::new("jobs-place-taken", &["x"]);
+        let old = desk.at("x");
+        // Large enough that the copy is still going on when it is stopped
+        let large = File::create(desk.at("large")).unwrap();
+        large.set_len(1 << 30).unwrap();
+        drop(large);
+        let (app, running) = (desk.around.clone(), desk.jobs.add(Kind::Copy));
+        let mut work = Work::new(desk.jobs.0.clone(), running.clone(), &app);
+        let put = desk.put("large", "new", crate::plan::Way::Copy);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let start = Instant::now();
+                while is_there(&old) {
+                    assert!(start.elapsed() < Duration::from_secs(5));
+                }
+                fs::write(&old, "another one").unwrap();
+                running.stop();
+            });
+            assert!(!work.replace(put, old.clone(), None));
+        });
+        let outcome = finish(&desk, work, &running);
+        assert_eq!(reasons(&outcome), [("x", &Reason::Exists)]);
+        assert_eq!(desk.undo().made, [desk.at("x (2)")]);
+        fs::remove_file(desk.at("large")).unwrap();
+        assert_eq!(desk.lines(), ["x=another one", "x (2)=x"]);
+    }
+
+    /// The files would go to a place that nobody has chosen.
+    #[test]
+    fn nothing_is_put_into_what_a_link_leads_to() {
+        let files = [r"from\l\x.txt", r"far\x.txt", r"to\"];
+        let desk = Desk::new("jobs-link-target", &files);
+        link(&desk.at(r"to\l"), &desk.at("far"));
+        let before = desk.lines();
+        for is_move in [false, true] {
+            let job = match is_move {
+                true => desk.shift(&[r"from\l"], "to"),
+                false => desk.copy(&[r"from\l"], "to"),
+            };
+            let (asked, outcome) = desk.answer_all(job, &[(Replace, false)]);
+            assert_eq!(asked, ["l for l and 0"]);
+            assert_eq!(outcome.failures, 0);
+            let lines = desk.lines();
+            for line in [r"far\x.txt", r"to\l\", r"to\l\x.txt=from\l\x.txt"] {
+                assert!(lines.contains(&line.to_owned()), "{line} in {lines:?}");
+            }
+            assert_eq!(desk.undo().failures, 0);
+            assert_eq!(desk.lines(), before);
+        }
+    }
+
+    #[test]
+    fn only_a_move_takes_empty_folders_away() {
+        let desk = Desk::new("jobs-empty", &[r"from\f\sub\", r"to\f\sub\"]);
+        let before = desk.lines();
+        assert_eq!(desk.end(desk.copy(&[r"from\f"], "to")), Outcome::default());
+        assert_eq!(desk.lines(), before);
+        assert_eq!(desk.end(desk.shift(&[r"from\f"], "to")), undoable());
+        assert_eq!(desk.lines(), [r"from\", r"to\", r"to\f\", r"to\f\sub\"]);
+        assert_eq!(desk.undo().failures, 0);
+        assert_eq!(desk.lines(), before);
+    }
+
+    /// Somebody decides by these which of the two goes.
+    #[test]
+    fn a_question_has_the_size_and_the_date_of_each_file() {
+        let desk = Desk::new("jobs-details", &[r"from\a", "a"]);
+        for (path, date) in [(r"from\a", 2_000), ("a", 1_000)] {
+            let file = OpenOptions::new().write(true).open(desk.at(path)).unwrap();
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(date))
+                .unwrap();
+        }
+        let (_, question) = desk.question(desk.copy(&[r"from\a"], ""));
+        let Question::SameName { new, old, .. } = question else {
+            panic!("{question:?}");
+        };
+        let path = |path: &str| desk.at(path).display().to_string();
+        assert_eq!(
+            (new.path, new.size, new.modified),
+            (path(r"from\a"), 6, 2_000)
+        );
+        assert_eq!((old.path, old.size, old.modified), (path("a"), 1, 1_000));
+    }
+
+    /// Only what another job has just taken away can be missing without a word.
+    #[test]
+    fn a_path_that_was_just_emptied_is_no_excuse_for_something_else() {
+        let desk = Desk::new("jobs-excuse", &["a", r"to\"]);
+        desk.end(desk.recycle(&["a"]));
+        let outcome = desk.end(desk.copy(&["a"], "to"));
+        assert_eq!(reasons(&outcome), [("a", &Reason::Gone)]);
+        desk.write("a", "a new one");
+        let held = hold(&desk.at("a"));
+        let recycled = desk.end(desk.recycle(&["a"]));
+        let moved = desk.end(desk.shift(&["a"], "to"));
+        drop(held);
+        for outcome in [recycled, moved] {
+            assert_eq!(reasons(&outcome), [("a", &Reason::InUse)]);
+        }
+        assert_eq!(desk.lines(), ["a=a new one", r"to\"]);
+    }
+
+    #[test]
+    fn files_that_another_job_is_busy_with_are_left_alone_and_no_others() {
+        let desk = Desk::new("jobs-busy", &[r"f\x", "f2"]);
+        desk.jobs.0.overlay.set(99, vec![desk.at("f")], vec![]);
+        desk.end(desk.recycle(&[r"f\x"]));
+        desk.end(desk.shift(&[r"f\x"], ""));
+        assert_eq!(desk.lines(), [r"f\", "f2", r"f\x"]);
+        desk.end(desk.recycle(&["f2"]));
+        assert_eq!(desk.lines(), [r"f\", r"f\x"]);
+    }
+
+    #[test]
+    fn files_that_were_cut_can_be_pasted_again_when_that_failed() {
+        let desk = Desk::new("jobs-paste-fails", &["a", r"to\"]);
+        let (paths, is_cut) = (vec![desk.at("a")], true);
+        lock(&desk.around.0).clipped = Some(Clipped { paths, is_cut });
+        let held = hold(&desk.at("a"));
+        let into = desk.at("to");
+        let outcome = desk.end(desk.start(Action::Paste { into }));
+        drop(held);
+        assert_eq!(reasons(&outcome), [("a", &Reason::InUse)]);
+        assert!(lock(&desk.around.0).clipped.is_some());
+    }
+
+    #[test]
+    fn everything_that_failed_is_counted() {
+        let desk = Desk::new("jobs-count", &[]);
+        let names: Vec<String> = (0..101).map(|number| number.to_string()).collect();
+        let names: Vec<&str> = names.iter().map(|name| &**name).collect();
+        let outcome = desk.end(desk.copy(&names, ""));
+        assert_eq!((outcome.failures, outcome.failed.len()), (101, 100));
+    }
+
+    /// Every file means the one that had this path when somebody chose it.
+    #[test]
+    fn a_file_that_is_chosen_and_replaced_arrives_with_its_old_content() {
+        let files = [r"from\f\x", r"into\f\x", r"into\x"];
+        // The address that somebody has typed can have other capitals than the results
+        for (is_move, chosen) in [
+            (false, r"into\f\x"),
+            (true, r"into\f\x"),
+            (true, r"INTO\F\x"),
+        ] {
+            let desk = Desk::new("jobs-chosen-replaced", &files);
+            let paths = [r"from\f", chosen];
+            let job = match is_move {
+                true => desk.shift(&paths, "into"),
+                false => desk.copy(&paths, "into"),
+            };
+            let (_, outcome) = desk.answer_all(job, &[(Replace, true)]);
+            assert_eq!(outcome.failures, 0);
+            let lines = desk.lines();
+            assert!(lines.contains(&r"into\f\x=from\f\x".into()), "{lines:?}");
+            assert!(lines.contains(&r"into\x=into\f\x".into()), "{lines:?}");
+        }
+    }
+
+    /// Such as the one that says that a folder has its own icon, or that it is hidden.
+    #[test]
+    fn a_folder_that_comes_back_has_its_attributes() {
+        use std::os::windows::fs::MetadataExt;
+        let desk = Desk::new("jobs-attributes", &[r"from\f\a", r"to\f\b"]);
+        let folder = desk.at(r"from\f");
+        let marked = Command::new("attrib")
+            .args(["+r", "+h"])
+            .arg(&folder)
+            .output();
+        assert!(marked.unwrap().status.success());
+        let attributes = || fs::metadata(&folder).unwrap().file_attributes() & 0x3;
+        assert_eq!(attributes(), 0x3);
+        desk.end(desk.shift(&[r"from\f"], "to"));
+        assert!(!is_there(&folder));
+        assert_eq!(desk.undo().failures, 0);
+        assert_eq!(attributes(), 0x3);
+    }
+
+    /// This is what comes from a folder on the network that has no letter. There is nothing at this
+    /// address, so nothing is asked of another computer.
+    #[test]
+    fn the_reason_for_a_network_folder_is_not_its_name() {
+        let desk = Desk::new("jobs-network", &["a"]);
+        let items = Items::Paths(vec![r"\\localhost\no such share\a.txt".into()]);
+        let into = desk.at("");
+        let outcome = desk.end(desk.start(Action::Copy { items, into }));
+        assert_ne!(reasons(&outcome), [("a.txt", &Reason::BadName)]);
+    }
+
+    /// A long copy replaces this file. Its row is there, and somebody presses Delete.
+    #[test]
+    fn a_file_that_another_job_replaces_is_not_passed_over_without_a_word() {
+        use crate::overlay::Coming;
+        let desk = Desk::new("jobs-passed-over", &["x"]);
+        let path = desk.at("x");
+        let listed = klarsyn_winfs::details(&path).unwrap();
+        let coming = Coming {
+            path: path.clone(),
+            listed,
+        };
+        // The same that `bring` says when `x` is replaced
+        desk.jobs
+            .0
+            .overlay
+            .set(99, vec![path.clone()], vec![coming]);
+        let outcome = desk.end(desk.recycle(&["x"]));
+        assert!(!is_there(&path) || outcome.failures > 0, "{outcome:?}");
+    }
+
+    /// Or it would take away what the other job hasn't come to yet.
+    #[test]
+    fn a_folder_where_another_job_is_busy_is_left_alone_and_told() {
+        use crate::overlay::Coming;
+        let desk = Desk::new("jobs-busy-folder", &[r"f\x", r"f\y", r"to\z"]);
+        let listed = klarsyn_winfs::details(&desk.at(r"f\x")).unwrap();
+        let path = desk.at(r"to\x");
+        let overlay = &desk.jobs.0.overlay;
+        overlay.set(99, vec![desk.at(r"f\x")], vec![Coming { path, listed }]);
+        let outcome = desk.end(desk.recycle(&["f", "to"]));
+        let busy = ["f", "to"].map(|name| (name, &Reason::Busy));
+        assert_eq!(reasons(&outcome), busy);
+        assert_eq!(reasons(&desk.rename("f", "g")), busy[..1]);
+        // What is beside it has nothing to do with that, and a short job is waited for
+        desk.end(desk.recycle(&[r"f\y"]));
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(50));
+                overlay.end(99, vec![]);
+            });
+            assert_eq!(desk.rename("f", "g").failures, 0);
+        });
+        assert_eq!(desk.lines(), ["g\\", r"g\x=f\x", r"to\", r"to\z"]);
+    }
+
+    /// It should have gone somewhere else first, and a program has it open. Nobody has agreed to lose
+    /// it where it is.
+    #[test]
+    fn a_file_that_cannot_make_room_is_not_replaced() {
+        let files = [r"from\f\x", r"into\f\x", r"into\x"];
+        let desk = Desk::new("jobs-no-room", &files);
+        let before = desk.lines();
+        let held = hold(&desk.at(r"into\f\x"));
+        let job = desk.shift(&[r"from\f", r"into\f\x"], "into");
+        let (_, outcome) = desk.answer_all(job, &[(Replace, true)]);
+        drop(held);
+        assert_eq!(
+            reasons(&outcome),
+            [("x", &Reason::InUse), ("x", &Reason::Exists)]
+        );
+        assert_eq!(desk.lines(), before);
+    }
+
+    /// What is in a folder can't take the place of that folder.
+    #[test]
+    fn a_link_does_not_replace_the_folder_that_it_is_in() {
+        let desk = Desk::new("jobs-inner-link", &[r"far\a", r"x\b"]);
+        link(&desk.at(r"x\x"), &desk.at("far"));
+        let before = desk.lines();
+        let (id, question) = desk.question(desk.shift(&[r"x\x"], ""));
+        assert_eq!(short(&question), "x for x and 0, no replace");
+        desk.end(desk.answer(id, Skip, false));
+        assert_eq!(desk.lines(), before);
+    }
+
+    /// The same where nothing can go to the Recycle Bin, such as on a USB stick. Names with a dot at
+    /// the end can't either.
+    #[test]
+    fn a_chosen_file_that_is_replaced_itself_is_not_lost_for_good() {
+        let files = [r"from\f\x.", r"into\f\x.", r"into\x."];
+        let desk = Desk::new("jobs-chain", &files);
+        let job = desk.shift(&[r"from\f", r"into\f\x."], "into");
+        let (asked, outcome) = desk.answer_all(job, &[(Replace, true), (GoOn, false)]);
+        let lines = desk.lines();
+        let is_left = |content: &str| lines.iter().any(|line| line.ends_with(content));
+        assert!(
+            is_left(r"into\f\x."),
+            "asked {asked:?}, {} failures, and what is left is {lines:?}",
+            outcome.failures
+        );
+    }
+
+    /// The rows go at once, so a folder looks empty while its files still wait for their turn. And a
+    /// folder can get another name while files are on their way to it.
+    #[test]
+    fn a_long_move_is_whole_whatever_happens_to_its_folders() {
+        let names: Vec<String> = (0..2000).map(|number| format!(r"f\{number}")).collect();
+        let names: Vec<&str> = names.iter().map(|name| &**name).collect();
+        let desk = Desk::new("jobs-way", &names);
+        fs::create_dir(desk.at("to")).unwrap();
+        let before = desk.lines();
+        let moving = desk.begun(desk.shift(&names, "to"));
+        while !moving.is_over() {
+            desk.rename("to", "new");
+            desk.end(desk.recycle(&["f"]));
+        }
+        assert_eq!(desk.end_of(&moving).failures, 0);
+        let lines = desk.lines();
+        let arrived = lines.iter().filter(|line| line.contains('=')).count();
+        assert_eq!(arrived, names.len());
+        while !lock(&desk.jobs.0.done).is_empty() {
+            assert_eq!(desk.undo().failures, 0);
+        }
+        assert_eq!(desk.lines(), before);
+    }
+
+    /// A file in the folder is open for a moment, such as for a virus scanner. Windows says that
+    /// before it says that the name is taken, and its engine waits and then makes up another name.
+    #[test]
+    fn a_folder_that_is_busy_for_a_moment_does_not_get_a_name_that_is_taken() {
+        let desk = Desk::new("jobs-busy-name", &[r"f\open", r"g\other"]);
+        let before = desk.lines();
+        let held = hold(&desk.at(r"f\open"));
+        let outcome = thread::scope(|scope| {
+            scope.spawn(move || {
+                thread::sleep(Duration::from_millis(100));
+                drop(held);
+            });
+            let (path, name) = (desk.at("f"), "g".into());
+            desk.wait_alone(desk.start(Action::Rename { path, name }))
+        });
+        let after = desk.lines();
+        desk.undo();
+        let undone = desk.lines();
+        assert_eq!(
+            after, before,
+            "the window hears {:?} and {} failures, and after an undo there is {undone:?}",
+            outcome.made, outcome.failures
+        );
+    }
+
+    /// Somebody agrees to lose what the question shows, and not what came after it.
+    #[test]
+    fn a_late_yes_does_not_delete_what_nobody_was_asked_about() {
+        let desk = Desk::new("jobs-late-delete", &[r"f\old"]);
+        let items = desk.items(&["f"]);
+        let (id, question) = desk.question(desk.start(Action::Delete { items }));
+        assert_eq!(short(&question), r#"2 5 ["f"] Wanted"#);
+        // Such as a download that ends while the question is open
+        desk.write(r"f\new", "came later");
+        let job = desk.answer(id, GoOn, false);
+        let job = desk.wait(job, |stage| !is_busy(stage));
+        assert!(
+            is_there(&desk.at(r"f\new")) || matches!(job.stage, Stage::Asking { .. }),
+            "it is gone for good: {job:?}"
+        );
+    }
+
+    #[test]
+    fn a_late_yes_does_not_replace_a_newer_file_for_good() {
+        let desk = Desk::new("jobs-late-replace", &[r"from\x.", "x."]);
+        let (id, _) = desk.question(desk.copy(&[r"from\x."], ""));
+        let (id, question) = desk.question(desk.answer(id, Replace, false));
+        assert_eq!(short(&question), r#"1 2 ["x."] BadPath"#);
+        desk.write("x.", "a day of work");
+        let job = desk.answer(id, GoOn, false);
+        let job = desk.wait(job, |stage| !is_busy(stage));
+        let lines = desk.lines();
+        assert!(
+            lines.iter().any(|line| line.ends_with("a day of work")),
+            "{lines:?}, and the job says {job:?}"
+        );
+    }
+
+    /// Two files with the same name are moved to the same place, one after the other. Both questions
+    /// show the old file, and the second answer takes the first new one.
+    #[test]
+    fn two_moves_to_one_name_do_not_lose_the_first_file() {
+        let desk = Desk::new("jobs-two-moves", &[r"a\x.", r"b\x.", "x."]);
+        let (one, _) = desk.question(desk.shift(&[r"a\x."], ""));
+        let (two, _) = desk.question(desk.shift(&[r"b\x."], ""));
+        let (one, _) = desk.question(desk.answer(one, Replace, false));
+        let (two, question) = desk.question(desk.answer(two, Replace, false));
+        assert_eq!(short(&question), r#"1 2 ["x."] BadPath"#);
+        let first = desk.end(desk.answer(one, GoOn, false));
+        assert_eq!(first.failures, 0);
+        let job = desk.wait(desk.answer(two, GoOn, false), |stage| !is_busy(stage));
+        let lines = desk.lines();
+        assert!(
+            lines.iter().any(|line| line.ends_with(r"a\x.")),
+            "{lines:?}, and the second job says {job:?}"
+        );
+    }
+
+    /// The first one waits for an answer while the second one begins and ends.
+    #[test]
+    fn what_was_asked_about_first_and_done_last_is_undone_first() {
+        let desk = Desk::new("jobs-answered-late", &[r"from\a", "a"]);
+        let (id, _) = desk.question(desk.copy(&[r"from\a"], ""));
+        let (folder, name) = (desk.at(""), "new".into());
+        desk.end(desk.start(Action::NewFolder { folder, name }));
+        desk.end(desk.answer(id, Replace, false));
+        assert_eq!(desk.lines(), [r"a=from\a", r"from\", r"from\a", r"new\"]);
+        desk.undo();
+        assert_eq!(desk.lines(), ["a", r"from\", r"from\a", r"new\"]);
+        desk.undo();
+        assert_eq!(desk.lines(), ["a", r"from\", r"from\a"]);
+    }
+
+    /// Such as a file in a zip that Explorer has open.
+    #[test]
+    fn pasting_what_is_no_real_file_says_so() {
+        let desk = Desk::new("jobs-paste-no-file", &[]);
+        let paths = Vec::new();
+        for (clipped, expected) in [
+            (
+                Some(Clipped {
+                    paths,
+                    is_cut: false,
+                }),
+                &[("", &Reason::NotOnDisk)][..],
+            ),
+            (None, &[]),
+        ] {
+            lock(&desk.around.0).clipped = clipped;
+            let into = desk.at("");
+            let outcome = desk.end(desk.start(Action::Paste { into }));
+            assert_eq!(reasons(&outcome), expected);
+        }
+    }
+
+    /// What was cut has another name by now.
+    #[test]
+    fn pasting_what_is_not_there_any_more_says_so() {
+        let desk = Desk::new("jobs-paste-gone", &["a", "to\\"]);
+        *lock(&desk.around.0) = Seen {
+            clipped: Some(Clipped {
+                paths: vec![desk.at("a")],
+                is_cut: true,
+            }),
+            ..Seen::default()
+        };
+        desk.rename("a", "b");
+        let into = desk.at("to");
+        let outcome = desk.end(desk.start(Action::Paste { into }));
+        assert_eq!(reasons(&outcome), [("a", &Reason::Gone)]);
+    }
+
+    /// Rule 8 in section 12. Ctrl+A in the results reaches them with Shift+Delete too.
+    #[test]
+    fn files_of_the_system_are_asked_about_before_they_go_for_good() {
+        let desk = Desk::new("jobs-system-delete", &["mine", r"app\tool"]);
+        lock(&desk.around.0).system = vec![desk.at(r"app\tool")];
+        let items = desk.items(&["mine", r"app\tool"]);
+        let (id, question) = desk.question(desk.start(Action::Delete { items }));
+        desk.jobs.get(id).unwrap().stop();
+        assert_eq!(short(&question), r#"1 ["tool"]"#);
+    }
+
+    /// The window says "What was deleted is in the Recycle Bin, and Ctrl+Z brings it back" about a
+    /// job of this kind that was stopped.
+    #[test]
+    fn a_stopped_job_that_says_recycle_can_be_undone() {
+        let names: Vec<String> = (0..3000).map(|number| format!("{number}.")).collect();
+        let names: Vec<&str> = names.iter().map(|name| &**name).collect();
+        let desk = Desk::new("jobs-stop-for-good", &names);
+        let before = desk.lines();
+        // No bin takes a name that ends in a dot, so this asks, and somebody agrees
+        let (id, _) = desk.question(desk.recycle(&names));
+        let job = desk.wait(
+            desk.answer(id, GoOn, false),
+            |stage| matches!(stage, Stage::Working { done, .. } if done.files > 0),
+        );
+        desk.jobs.get(job.id).unwrap().stop();
+        let job = desk.wait(job, |stage| matches!(stage, Stage::Done(_)));
+        let Stage::Done(outcome) = &job.stage else {
+            return;
+        };
+        assert!(outcome.was_stopped && desk.lines().len() < before.len());
+        desk.undo();
+        let is_back = desk.lines() == before;
+        assert!(
+            job.kind != Kind::Recycle || is_back,
+            "they are gone for good"
+        );
+    }
+
+    /// Somebody presses Ctrl+Z to take back what is still going on.
+    #[test]
+    fn undo_during_a_job_leaves_what_was_done_before_it_alone() {
+        let desk = Desk::new("jobs-undo-early", &["a", r"to\"]);
+        desk.end(desk.copy(&["a"], "to"));
+        assert!(is_there(&desk.at(r"to\a")));
+        let big = File::create(desk.at("film")).unwrap();
+        big.set_len(2 << 30).unwrap();
+        drop(big);
+        let job = desk.wait(
+            desk.copy(&["film"], "to"),
+            |stage| matches!(stage, Stage::Working { done, .. } if done.bytes > 0),
+        );
+        let undone = desk.wait_alone(desk.start(Action::Undo));
+        let running = desk.jobs.get(job.id).unwrap();
+        assert!(!running.is_over());
+        running.stop();
+        let outcome = desk.end(job);
+        // Nothing of the film is left, and "Ctrl+Z takes it away" is what the window says now
+        assert!(outcome.was_stopped && outcome.made.is_empty());
+        assert!(!is_there(&desk.at(r"to\film")));
+        assert!(is_there(&desk.at(r"to\a")), "{undone:?}");
     }
 
     // Random actions

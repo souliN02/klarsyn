@@ -169,7 +169,7 @@ export function PaneView(props: PaneViewProps) {
           className="flex shrink-0 items-start gap-2 border-edge border-t px-5 py-2 text-second"
         >
           <WarningCircleIcon size={16} weight="fill" className="mt-0.5 shrink-0 text-danger" />
-          <span className="flex-1">{notice(text)}</span>
+          <Said lines={notice(text).split("\n")} />
           <button
             type="button"
             aria-label={text.close}
@@ -186,6 +186,27 @@ export function PaneView(props: PaneViewProps) {
         {children}
       </footer>
     </section>
+  );
+}
+
+/** What went wrong. The first line says it, and the others are only for who wants all of it. */
+function Said({ lines: [first, ...others] }: { lines: string[] }) {
+  const { text } = useLanguage();
+  return (
+    <div className="min-w-0 flex-1 wrap-anywhere">
+      <p>{first}</p>
+      {others.length > 0 && (
+        <details>
+          <summary className="w-fit rounded-row font-medium text-ink">{text.showThem}</summary>
+          <ul className="mt-1 max-h-32 overflow-y-auto">
+            {others.map((line, at) => (
+              // Two files in different folders can have the same name
+              <li key={at}>{line}</li>
+            ))}
+          </ul>
+        </details>
+      )}
+    </div>
   );
 }
 

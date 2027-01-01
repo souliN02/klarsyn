@@ -19,21 +19,23 @@ use windows::{
         Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL},
         System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
         UI::Shell::{
-            FOF_NO_CONNECTED_ELEMENTS, FOF_NO_UI, FOF_RENAMEONCOLLISION, FOF_WANTNUKEWARNING,
-            FOFX_PRESERVEFILEEXTENSIONS, FOFX_RECYCLEONDELETE, FOFX_SHOWELEVATIONPROMPT,
-            FileOperation, IFileOperation, IFileOperationProgressSink,
+            FILEOPERATION_FLAGS, FOF_NO_CONNECTED_ELEMENTS, FOF_NO_UI, FOF_RENAMEONCOLLISION,
+            FOF_WANTNUKEWARNING, FOFX_PRESERVEFILEEXTENSIONS, FOFX_RECYCLEONDELETE,
+            FOFX_SHOWELEVATIONPROMPT, FileOperation, IFileOperation, IFileOperationProgressSink,
             IFileOperationProgressSink_Impl, IShellItem, SHCreateItemFromParsingName,
             SHCreateItemFromRelativeName, TSF_DELETE_RECYCLE_IF_POSSIBLE,
         },
     },
-    core::{HRESULT, HSTRING, PCWSTR, Ref, Result as Answer, implement},
+    core::{Error, HRESULT, HSTRING, PCWSTR, Ref, Result as Answer, implement},
 };
 
 use crate::{
     error::FileError,
-    files::{LeftOut, Progress, check_free, check_into_itself, move_by_copying, rename_exactly},
-    folder::exactly,
-    look::{Fitting, fits, is_same_drive, measure},
+    files::{
+        Arrived, LeftOut, Progress, check_free, check_into_itself, move_by_copying, rename_exactly,
+    },
+    folder::{exactly, plain},
+    look::{Contents, Fitting, fits, is_same_drive, measure},
     sandbox,
     shell::{on_shell_thread, path_of},
 };
@@ -92,15 +94,6 @@ pub fn restore(files: Vec<(Binned, PathBuf)>, progress: &Progress) -> Vec<Result
         .collect()
 }
 
-/// Something that was moved.
-#[derive(Debug)]
-pub struct Moved {
-    /// Where it is now. That is another name when a program took this one at the last moment.
-    pub to: PathBuf,
-    /// When there is anything in here it was only copied, and the original is still there, whole.
-    pub left_out: Vec<LeftOut>,
-}
-
 enum Way {
     Engine,
     Rename,
@@ -114,7 +107,7 @@ enum Way {
 pub fn move_files(
     files: &[(PathBuf, PathBuf)],
     progress: &Progress,
-) -> Vec<Result<Moved, FileError>> {
+) -> Vec<Result<Arrived, FileError>> {
     let ways: Vec<_> = files.iter().map(|(from, to)| way(from, to)).collect();
     let for_engine = files.iter().zip(&ways);
     let for_engine = for_engine.filter(|(_, way)| matches!(way, Ok(Way::Engine)));
@@ -126,22 +119,20 @@ pub fn move_files(
         |operation, (from, to), sink| operation.move_to(from, to, sink),
     );
     let mut said = said.into_iter();
-    let moved = files.iter().zip(ways).map(|((from, to), way)| {
-        let (mut to, mut left_out) = (to.clone(), Vec::new());
-        match way? {
-            // The path as it was given, with the name that the file has got
-            Way::Engine => {
-                let place = said.next().unwrap_or_default().place()?;
-                to.set_file_name(place.file_name().unwrap_or_default());
-            }
+    let moved = files.iter().zip(ways).map(|(file, way)| {
+        let (from, to) = file;
+        let to = match way? {
+            Way::Engine => said.next().unwrap_or_default().named(to)?,
             Way::Rename => {
                 progress.go_on()?;
-                rename_exactly(from, &to)?;
-                add_size(&to, progress);
+                rename_exactly(from, to)?;
+                add_size(to, progress);
+                to.clone()
             }
-            Way::Copy => left_out = move_by_copying(from, &to, progress)?,
-        }
-        Ok(Moved { to, left_out })
+            Way::Copy => return move_by_copying(file, progress),
+        };
+        let left_out = Vec::new();
+        Ok(Arrived { to, left_out })
     });
     moved.collect()
 }
@@ -166,18 +157,19 @@ fn way(from: &Path, to: &Path) -> Result<Way, FileError> {
 }
 
 // What our own code was refused. Windows' engine finds the real reason, and in a finished build it
-// asks for admin rights if they would help.
+// asks for admin rights if they would help. Whoever calls these has asked the sandbox.
 
-pub(crate) fn rename(from: &Path, to: &Path) -> Result<(), FileError> {
+/// Gives back where it is now, and so does `make`.
+pub(crate) fn rename(from: &Path, to: &Path) -> Result<PathBuf, FileError> {
     let said = one(&Progress::default(), |operation, sink| {
         let (item, (_, name)) = (operation.item(from)?, operation.parts(to)?);
         // SAFETY: as in `Operation::move_to`.
         unsafe { operation.engine.RenameItem(&item, &name, sink) }.map_err(FileError::from)
     });
-    said.place().map(drop)
+    said.named(to)
 }
 
-pub(crate) fn make(path: &Path, is_folder: bool) -> Result<(), FileError> {
+pub(crate) fn make(path: &Path, is_folder: bool) -> Result<PathBuf, FileError> {
     let kind = if is_folder {
         FILE_ATTRIBUTE_DIRECTORY
     } else {
@@ -190,28 +182,44 @@ pub(crate) fn make(path: &Path, is_folder: bool) -> Result<(), FileError> {
         unsafe { engine.NewItem(&folder, kind.0, &name, PCWSTR::null(), sink) }
             .map_err(FileError::from)
     });
-    said.place().map(drop)
+    said.named(path)
 }
 
 /// For good.
-pub(crate) fn delete(path: &Path, progress: &Progress) -> Result<(), FileError> {
-    let said = one(progress, |operation, sink| operation.delete(path, sink));
-    match said.failed.into_iter().next() {
-        Some(failed) => Err(failed.why),
-        None => Ok(()),
-    }
+pub(crate) fn delete(files: &[&Contents], progress: &Progress) -> Vec<Result<(), FileError>> {
+    let said = each(files, false, progress, |operation, contents, sink| {
+        sandbox::check(contents.path())?;
+        operation.delete(contents.path(), sink)
+    });
+    let deleted = said
+        .into_iter()
+        .map(|said| match said.failed.into_iter().next() {
+            Some(failed) => Err(failed.why),
+            None => Ok(()),
+        });
+    deleted.collect()
 }
 
-pub(crate) fn copy(from: &Path, to: &Path, progress: &Progress) -> Result<Vec<LeftOut>, FileError> {
-    let said = one(progress, |operation, sink| {
+pub(crate) fn copy(
+    files: &[&(PathBuf, PathBuf)],
+    progress: &Progress,
+) -> Vec<Result<Arrived, FileError>> {
+    let said = each(files, false, progress, |operation, (from, to), sink| {
+        sandbox::check(to)?;
         let (item, (folder, name)) = (operation.item(from)?, operation.parts(to)?);
         // SAFETY: as in `Operation::move_to`.
         unsafe { operation.engine.CopyItem(&item, &folder, &name, sink) }.map_err(FileError::from)
     });
-    match said.place {
-        Some(_) => Ok(said.failed),
-        None => said.place().map(|_| Vec::new()),
-    }
+    let copied = said.into_iter().zip(files).map(|(mut said, (_, to))| {
+        // What is missing in a folder doesn't keep the folder from being there
+        let left_out = match said.place {
+            Some(_) => std::mem::take(&mut said.failed),
+            None => Vec::new(),
+        };
+        let to = said.named(to)?;
+        Ok(Arrived { to, left_out })
+    });
+    copied.collect()
 }
 
 /// What Windows has said about one file.
@@ -238,10 +246,28 @@ impl Said {
             (None, None) => Err(other("Windows didn't say where the file is now")),
         }
     }
+
+    /// The same in the words of whoever asked: this path, with the name that the file has got.
+    fn named(self, to: &Path) -> Result<PathBuf, FileError> {
+        let place = self.place()?;
+        Ok(to.with_file_name(place.file_name().unwrap_or_default()))
+    }
 }
 
 fn other(reason: &str) -> FileError {
     FileError::Windows(io::Error::other(reason))
+}
+
+/// Windows gives the same answer when somebody has stopped the job and when somebody doesn't give it
+/// admin rights.
+fn reason(error: Error, progress: &Progress) -> FileError {
+    match error.into() {
+        FileError::Stopped if !progress.is_stopped() => {
+            progress.refuse();
+            FileError::Forbidden
+        }
+        why => why,
+    }
 }
 
 /// The engine's thread writes in it, through the sink of that file.
@@ -268,6 +294,9 @@ fn each<T: Sync>(
     progress: &Progress,
     add: impl Fn(&Operation, &T, &IFileOperationProgressSink) -> Result<(), FileError> + Sync,
 ) -> Vec<Said> {
+    if files.is_empty() {
+        return Vec::new(); // or Windows would still need some milliseconds
+    }
     let all: Vec<_> = files.iter().map(|_| Shared::default()).collect();
     let done = on_shell_thread(|| {
         while !progress.is_stopped() {
@@ -292,7 +321,7 @@ fn each<T: Sync>(
             let ended = unsafe { operation.engine.PerformOperations() };
             // Something must come out of it, or this would go on forever
             if !open(first).is_over && !progress.is_stopped() {
-                let why = ended.err().map(FileError::from);
+                let why = ended.err().map(|error| reason(error, progress));
                 let why = why.unwrap_or_else(|| other("Windows did nothing with it"));
                 open(first).fail(PathBuf::new(), why);
             }
@@ -316,20 +345,27 @@ struct Operation {
     folders: RefCell<HashMap<PathBuf, IShellItem>>,
 }
 
+/// Our own checks come first. Most of these are there for when something changes after that.
+fn flags(to_bin: bool, may_ask: bool) -> FILEOPERATION_FLAGS {
+    let mut flags = FOF_NO_UI
+        | FOF_RENAMEONCOLLISION
+        | FOFX_PRESERVEFILEEXTENSIONS
+        // Or the folder `page_files` goes with the file `page.htm`, and nobody hears about it
+        | FOF_NO_CONNECTED_ELEMENTS;
+    if to_bin {
+        flags |= FOFX_RECYCLEONDELETE | FOF_WANTNUKEWARNING;
+    }
+    if may_ask {
+        flags |= FOFX_SHOWELEVATIONPROMPT;
+    }
+    flags
+}
+
 impl Operation {
     fn new(to_bin: bool, progress: &Progress) -> Answer<Self> {
-        // Our own checks come first. These flags are there for when something changes after that
-        let mut flags = FOF_NO_UI
-            | FOF_RENAMEONCOLLISION
-            | FOFX_PRESERVEFILEEXTENSIONS
-            // Or the folder `page_files` goes with the file `page.htm`, and nobody hears about it
-            | FOF_NO_CONNECTED_ELEMENTS;
-        if to_bin {
-            flags |= FOFX_RECYCLEONDELETE | FOF_WANTNUKEWARNING;
-        }
-        if cfg!(feature = "real-files") {
-            flags |= FOFX_SHOWELEVATIONPROMPT;
-        }
+        // Only a finished build asks for admin rights, and only until somebody says no
+        let may_ask = cfg!(feature = "real-files") && !progress.was_refused();
+        let flags = flags(to_bin, may_ask);
         // This one is only there to stop in the middle of a file
         let sink = Sink::start(false, progress, None);
         // SAFETY: the engine is new and belongs to this thread.
@@ -379,10 +415,9 @@ impl Operation {
         }
         // Through a link it can be on another drive than it looks. Windows' engine must know that,
         // or it copies what it should only rename, and then a link becomes an empty folder
-        let real = fs::canonicalize(exactly(folder)).unwrap_or_default();
-        let real = real.to_str().and_then(|real| real.strip_prefix(r"\\?\"));
-        let real = real.map(Path::new).filter(|real| fits(real));
-        let real = HSTRING::from(real.unwrap_or(folder));
+        let real = fs::canonicalize(exactly(folder)).map(plain).ok();
+        let real = real.filter(|real| fits(real));
+        let real = HSTRING::from(real.as_deref().unwrap_or(folder));
         // SAFETY: the path ends with a zero.
         let item: IShellItem = unsafe { SHCreateItemFromParsingName(&real, None)? };
         self.folders
@@ -419,7 +454,15 @@ impl Sink {
 }
 
 impl Sink_Impl {
-    fn before(&self) -> Answer<()> {
+    /// Every file that Windows is going to work on comes here, also those in a folder.
+    fn before(&self, item: Ref<IShellItem>) -> Answer<()> {
+        if let Some(path) = item.as_ref().and_then(path_of) {
+            self.progress.is_at(&path);
+        }
+        self.go_on()
+    }
+
+    fn go_on(&self) -> Answer<()> {
         Ok(self.progress.go_on().map_err(|_| E_ABORT)?)
     }
 
@@ -431,7 +474,12 @@ impl Sink_Impl {
         said.is_over = true;
         if let Err(error) = done.ok() {
             let path = item.as_ref().and_then(path_of);
-            said.fail(path.unwrap_or_default(), error.into());
+            // When the first reason is already there, this is only what came of it
+            let why = match said.failed.is_empty() {
+                true => reason(error, &self.progress),
+                false => error.into(),
+            };
+            said.fail(path.unwrap_or_default(), why);
         } else if let Some(place) = new.as_ref().and_then(path_of) {
             add_size(&place, &self.progress);
             // A folder comes before what is in it
@@ -450,8 +498,8 @@ fn add_size(place: &Path, progress: &Progress) {
 type Item<'a> = Ref<'a, IShellItem>;
 
 impl IFileOperationProgressSink_Impl for Sink_Impl {
-    fn PreDeleteItem(&self, flags: u32, _: Item) -> Answer<()> {
-        self.before()?;
+    fn PreDeleteItem(&self, flags: u32, item: Item) -> Answer<()> {
+        self.before(item)?;
         if self.to_bin && flags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 == 0 {
             if let Some(said) = &self.said {
                 let why = other("Windows would delete it for good");
@@ -466,8 +514,8 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         self.after(item, done, new)
     }
 
-    fn PreMoveItem(&self, _: u32, _: Item, _: Item, _: &PCWSTR) -> Answer<()> {
-        self.before()
+    fn PreMoveItem(&self, _: u32, item: Item, _: Item, _: &PCWSTR) -> Answer<()> {
+        self.before(item)
     }
 
     #[rustfmt::skip]
@@ -475,8 +523,8 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         self.after(item, done, new)
     }
 
-    fn PreCopyItem(&self, _: u32, _: Item, _: Item, _: &PCWSTR) -> Answer<()> {
-        self.before()
+    fn PreCopyItem(&self, _: u32, item: Item, _: Item, _: &PCWSTR) -> Answer<()> {
+        self.before(item)
     }
 
     #[rustfmt::skip]
@@ -484,8 +532,8 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         self.after(item, done, new)
     }
 
-    fn PreRenameItem(&self, _: u32, _: Item, _: &PCWSTR) -> Answer<()> {
-        self.before()
+    fn PreRenameItem(&self, _: u32, item: Item, _: &PCWSTR) -> Answer<()> {
+        self.before(item)
     }
 
     #[rustfmt::skip]
@@ -494,7 +542,7 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
     }
 
     fn PreNewItem(&self, _: u32, _: Item, _: &PCWSTR) -> Answer<()> {
-        self.before()
+        self.go_on()
     }
 
     #[rustfmt::skip]
@@ -503,7 +551,7 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
     }
 
     fn UpdateProgress(&self, _: u32, _: u32) -> Answer<()> {
-        self.before()
+        self.go_on()
     }
 
     fn StartOperations(&self) -> Answer<()> {
@@ -531,11 +579,23 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
 mod tests {
     use std::slice::from_ref;
 
+    use windows::Win32::UI::Shell::COPYENGINE_E_USER_CANCELLED;
+
     use super::*;
     use crate::{
         check_for_bin, sandbox,
         testing::{self, *},
     };
+
+    // For one file
+
+    fn copy(from: &Path, to: &Path, progress: &Progress) -> Result<Arrived, FileError> {
+        super::copy(&[&(from.into(), to.into())], progress).remove(0)
+    }
+
+    fn delete(path: &Path, progress: &Progress) -> Result<(), FileError> {
+        super::delete(&[&Contents::of(path, progress)?], progress).remove(0)
+    }
 
     /// Everything that can go to the bin, without the files that Windows would delete for good.
     fn recycled(
@@ -561,7 +621,7 @@ mod tests {
         share(&shared);
         write(&shared.join("Økonomi.txt"), "a");
         write(&shared.join("fixed.txt"), "fixed");
-        set_attributes(&shared.join("fixed.txt"), &["+r", "+h"]);
+        attrib(&shared.join("fixed.txt"), &["+r", "+h"]);
         write(&shared.join("web.txt"), "web");
         write(&shared.join("web.txt:Zone.Identifier"), "ZoneId=3");
         write(&shared.join("mappe").join("sub").join("b.txt"), "b");
@@ -738,6 +798,24 @@ mod tests {
         assert_eq!(tree(&folder), before);
     }
 
+    /// The same for the Recycle Bin: whoever hears that it failed still has all of it.
+    #[test]
+    fn a_folder_with_an_open_file_stays_whole() {
+        let folder = sandbox("bin busy r-spec");
+        let mut bin = CleanBin::default();
+        let busy = folder.join("busy");
+        for name in ["a.txt", "open.txt", "z.txt"] {
+            write(&busy.join("sub").join(name), name);
+        }
+        write(&busy.join("first.txt"), "first");
+        let before = tree(&folder);
+        let held = hold(&busy.join("sub").join("open.txt"));
+        let done = recycled(from_ref(&busy), &Progress::default(), &mut bin);
+        assert!(matches!(done[0].1, Err(FileError::InUse)), "{done:?}");
+        drop(held);
+        assert_eq!(tree(&folder), before);
+    }
+
     /// Without our own check, as when another program takes the name right after it.
     #[test]
     fn a_name_that_is_taken_at_the_last_moment_is_not_overwritten() {
@@ -751,10 +829,16 @@ mod tests {
         assert!(place.file_name() != to.file_name() && place.extension() == to.extension());
         assert_eq!(read(&to) + &read(&place), "oldnew");
 
-        copy(&place, &to, &none).unwrap();
-        rename(&place, &to).unwrap();
-        make(&to, true).unwrap();
-        make(&to, false).unwrap();
+        // And whoever asks hears where it is, or Ctrl+Z would take the file that was there
+        for made in [
+            copy(&place, &to, &none).map(|copied| copied.to),
+            rename(&place, &to),
+            make(&to, true),
+            make(&to, false),
+        ] {
+            let made = made.unwrap();
+            assert!(made != to && is_there(&made), "{made:?}");
+        }
         assert_eq!(read(&to), "old");
         assert_eq!(tree(&folder.join("to")).len(), 5);
     }
@@ -777,6 +861,7 @@ mod tests {
         });
         let gone = done.iter().filter(|(_, done)| done.is_ok()).count();
         assert!((3..60).contains(&gone), "{gone}");
+        assert!(files.contains(&progress.place()));
         for (path, done) in &done {
             assert_eq!(is_there(path), done.is_err());
             assert!(matches!(done, Ok(_) | Err(FileError::Stopped)), "{done:?}");
@@ -814,6 +899,39 @@ mod tests {
         assert_eq!(progress.done(), (1, 1));
     }
 
+    /// Windows gives the same answer for both, and nobody may hear a question again after a no.
+    #[test]
+    fn a_no_to_admin_rights_is_not_a_stop() {
+        let answer = |progress: &Progress| {
+            let said = Shared::default();
+            let sink = Sink::start(false, progress, Some(&said));
+            let none = PCWSTR::null();
+            // SAFETY: there is nothing in this call but a number.
+            unsafe { sink.PostMoveItem(0, None, None, none, COPYENGINE_E_USER_CANCELLED, None) }
+                .unwrap();
+            std::mem::take(&mut *open(&said)).place().unwrap_err()
+        };
+        let progress = Progress::default();
+        assert!(matches!(answer(&progress), FileError::Forbidden));
+        assert!(progress.was_refused() && progress.alone().was_refused());
+        let progress = Progress::default();
+        progress.stop();
+        assert!(matches!(answer(&progress), FileError::Stopped));
+        assert!(!progress.was_refused() && !progress.alone().is_stopped());
+    }
+
+    #[test]
+    fn the_engine_never_overwrites_and_only_asks_when_it_may() {
+        let has = |flags: FILEOPERATION_FLAGS, one| flags.0 & one != FILEOPERATION_FLAGS(0).0;
+        for (to_bin, may_ask) in [(false, false), (false, true), (true, false), (true, true)] {
+            let flags = flags(to_bin, may_ask);
+            assert!(has(flags, FOF_RENAMEONCOLLISION.0));
+            assert_eq!(has(flags, FOFX_RECYCLEONDELETE.0), to_bin);
+            assert_eq!(has(flags, FOF_WANTNUKEWARNING.0), to_bin);
+            assert_eq!(has(flags, FOFX_SHOWELEVATIONPROMPT.0), may_ask);
+        }
+    }
+
     /// Explorer takes a saved web page and the folder with its pictures for one thing.
     #[test]
     fn a_web_page_goes_without_the_folder_that_belongs_to_it() {
@@ -839,7 +957,8 @@ mod tests {
         let held = hold(&from.join("sub").join("open.txt"));
         assert!(matches!(rename(&from, &to), Err(FileError::InUse)));
         let progress = Progress::default();
-        assert!(copy(&from, &to, &progress).unwrap().is_empty());
+        let copied = copy(&from, &to, &progress).unwrap();
+        assert!(copied.to == to && copied.left_out.is_empty());
         assert_eq!(tree(&to), tree(&from));
         assert_eq!(progress.done(), (5, 18));
         junction(&from.join("link"), &outside);

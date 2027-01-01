@@ -42,6 +42,8 @@ type Paths = HashSet<String>;
 struct Changes {
     going: Paths,
     coming: HashMap<String, Listed>,
+    /// Every folder that one of these is in, up to the drive.
+    folders: Paths,
 }
 
 #[derive(Clone)]
@@ -60,6 +62,21 @@ fn key(path: &Path) -> String {
 
 fn keys(paths: Vec<PathBuf>) -> Paths {
     paths.iter().map(|path| key(path)).collect()
+}
+
+fn folders_of<'a>(paths: impl Iterator<Item = &'a String>) -> Paths {
+    let mut folders = Paths::new();
+    for path in paths {
+        let mut at = &**path;
+        while let Some((folder, _)) = at.rsplit_once('\\') {
+            if folders.contains(folder) {
+                break;
+            }
+            folders.insert(folder.to_owned());
+            at = folder;
+        }
+    }
+    folders
 }
 
 /// One of them is this path or a folder above it.
@@ -97,9 +114,11 @@ impl Overlay {
             }
             (key(&path), listed)
         });
+        let (going, coming) = (keys(going), coming.collect::<HashMap<_, _>>());
         let changes = Changes {
-            going: keys(going),
-            coming: coming.collect(),
+            folders: folders_of(going.iter().chain(coming.keys())),
+            going,
+            coming,
         };
         self.change().jobs.insert(job, Arc::new(changes));
     }
@@ -132,6 +151,15 @@ impl Overlay {
 
     pub fn is_going(&self, path: &Path) -> bool {
         self.lock().is_going(&key(path))
+    }
+
+    /// Whether a job still has something to do in this folder, or puts something in this place.
+    /// Whoever would take it away now takes the files that the job hasn't come to yet.
+    pub fn is_busy(&self, path: &Path) -> bool {
+        let (now, key) = (self.lock(), key(path));
+        let is_at_it =
+            |job: &Arc<Changes>| job.folders.contains(&key) || job.coming.contains_key(&key);
+        now.jobs.values().any(is_at_it)
     }
 
     #[cfg(test)]

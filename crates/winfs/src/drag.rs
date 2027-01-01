@@ -769,7 +769,7 @@ mod tests {
         let all = files(&[r"C:\Økonomi\å 😀.txt", &long, r"\\server\share\a.txt"]);
         assert_eq!(paths_in(&data(&all).unwrap()), all);
         let odd = files(&[&format!(r"\\?\{long}"), r"a.txt", r"\\?\UNC\s\t\a"]);
-        let read = files(&[&long, r"\\?\UNC\s\t\a"]);
+        let read = files(&[&long, r"\\s\t\a"]);
         assert_eq!(paths_in(&data(&odd).unwrap()), read);
     }
 
@@ -862,5 +862,47 @@ mod tests {
         assert_eq!(ask(false, MK_LBUTTON | MK_CONTROL), S_OK);
         assert_eq!(ask(true, MK_LBUTTON), DRAGDROP_S_CANCEL);
         assert_eq!(ask(false, MK_CONTROL), DRAGDROP_S_DROP);
+    }
+
+    /// What comes of a program that gives these bytes as its list of files.
+    fn files_from(bytes: &[u8]) -> Vec<PathBuf> {
+        // SAFETY: the memory is as large as `bytes`, and the object gives it back.
+        let data: IDataObject = unsafe {
+            let memory = GlobalAlloc(GMEM_MOVEABLE, bytes.len()).unwrap();
+            let start = GlobalLock(memory).cast::<u8>();
+            if !start.is_null() {
+                start.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+                let _ = GlobalUnlock(memory);
+            }
+            let medium = STGMEDIUM {
+                tymed: FILES.tymed,
+                u: STGMEDIUM_0 { hGlobal: memory },
+                ..Default::default()
+            };
+            let data: IDataObject = SHCreateDataObject(None, None, None).unwrap();
+            data.SetData(&FILES, &medium, true).unwrap();
+            data
+        };
+        paths_in(&data)
+    }
+
+    /// Windows believes what is in it, and then the whole program would end here.
+    #[test]
+    fn a_broken_list_of_files_has_no_files() {
+        let list = |start: u32, is_wide: u32, paths: &[u8]| {
+            let numbers = [start, 0, 0, 0, is_wide].map(u32::to_le_bytes);
+            files_from(&[&numbers.concat(), paths].concat())
+        };
+        let text = "C:\\a\0C:\\b\0\0";
+        let wide: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let files = [r"C:\a", r"C:\b"].map(PathBuf::from);
+        assert_eq!(list(20, 1, &wide), files);
+        assert_eq!(list(20, 0, text.as_bytes()), files);
+
+        let none = [""; 0].map(PathBuf::from);
+        assert_eq!(list(0x7fff_ff00, 1, &wide), none);
+        assert_eq!(list(20, 1, &wide[..wide.len() - 2]), none);
+        assert_eq!(list(20, 0, &text.as_bytes()[..9]), none);
+        assert_eq!(files_from(&[20; 8]), none);
     }
 }

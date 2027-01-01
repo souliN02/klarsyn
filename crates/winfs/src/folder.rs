@@ -5,7 +5,7 @@ use std::{
     fs::{self, Metadata},
     io,
     os::windows::fs::MetadataExt,
-    path::{Component, Path, PathBuf},
+    path::{Component, Path, PathBuf, Prefix},
 };
 
 use windows::{
@@ -70,11 +70,49 @@ pub fn folder_date(folder: &Path) -> io::Result<u64> {
 }
 
 /// The form of a path that Windows takes as it is, for long paths and names such as `nul`.
-pub(crate) fn exactly(path: &Path) -> PathBuf {
+pub fn exactly(path: &Path) -> PathBuf {
     let mut exact = OsString::from(r"\\?\");
     // Not as text, because a name can hold half of an emoji. That would become another name
-    exact.push(path);
+    match way_to(path) {
+        Some((Prefix::UNC(computer, share), rest)) => {
+            exact.push(r"UNC\");
+            exact.push(computer);
+            exact.push(r"\");
+            exact.push(share);
+            exact.push(rest);
+        }
+        _ => exact.push(path),
+    }
     exact.into()
+}
+
+/// The other way round. Some programs give paths in that form, and nobody wants to read them.
+pub(crate) fn plain(path: PathBuf) -> PathBuf {
+    let mut plain = OsString::new();
+    match way_to(&path) {
+        Some((Prefix::VerbatimDisk(letter), rest)) => {
+            plain.push(format!("{}:", char::from(letter)));
+            plain.push(rest);
+        }
+        Some((Prefix::VerbatimUNC(computer, share), rest)) => {
+            plain.push(r"\\");
+            plain.push(computer);
+            plain.push(r"\");
+            plain.push(share);
+            plain.push(rest);
+        }
+        _ => return path,
+    }
+    plain.into()
+}
+
+/// The drive or the computer that a path begins with, and what comes after it.
+fn way_to(path: &Path) -> Option<(Prefix<'_>, &Path)> {
+    let mut parts = path.components();
+    match parts.next() {
+        Some(Component::Prefix(prefix)) => Some((prefix.kind(), parts.as_path())),
+        _ => None,
+    }
 }
 
 /// The full path with every name as it is written on the disk, so `c:\users` becomes `C:\Users`.
@@ -122,6 +160,8 @@ pub fn sort_key(name: &str) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::windows::ffi::OsStringExt;
+
     use windows::{
         Win32::{
             System::Com::IBindCtx,
@@ -169,6 +209,28 @@ mod tests {
         ] {
             assert_eq!(missing.kind(), io::ErrorKind::NotFound);
         }
+    }
+
+    #[test]
+    fn a_path_can_go_to_its_exact_form_and_back() {
+        let half_an_emoji: OsString = OsStringExt::from_wide(&[0xd83d]);
+        for (path, exact) in [
+            (r"C:\", r"\\?\C:\"),
+            (r"C:\a b\c.", r"\\?\C:\a b\c."),
+            (r"\\server\share\", r"\\?\UNC\server\share\"),
+            (r"\\server\share\a\nul", r"\\?\UNC\server\share\a\nul"),
+        ] {
+            for end in [OsStr::new(""), &half_an_emoji] {
+                let [path, exact] = [path, exact].map(|start| {
+                    let mut path = OsString::from(start);
+                    path.push(end);
+                    path
+                });
+                assert_eq!(exactly(path.as_ref()).as_os_str(), exact);
+                assert_eq!(plain(exact.into()).as_os_str(), path);
+            }
+        }
+        assert_eq!(plain("a.txt".into()), Path::new("a.txt"));
     }
 
     #[test]

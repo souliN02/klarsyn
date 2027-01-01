@@ -78,7 +78,7 @@ pub struct Opened {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Chosen {
     pub path: PathBuf,
-    /// It is under the heading "System and app folders".
+    /// It is a result, and Windows or some program keeps its own files there.
     pub in_system_folder: bool,
 }
 
@@ -691,7 +691,10 @@ pub async fn close_list(list: u32, lists: State<'_, Lists>) -> Result<(), ()> {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::{
+        fs,
+        sync::atomic::{AtomicU32, Ordering::Relaxed},
+    };
 
     use klarsyn_protocol::State as IndexState;
     use klarsyn_winfs::ShownFolder;
@@ -919,6 +922,7 @@ mod tests {
         let name = |round: u32| folder.join(format!("file {round}"));
         fs::write(name(0), "").unwrap();
         let (list, _) = open(&lists, &folder).await.unwrap();
+        let looked = AtomicU32::new(0);
         std::thread::scope(|scope| {
             let job = scope.spawn(|| {
                 for round in 0..500 {
@@ -927,6 +931,11 @@ mod tests {
                     lists.overlay.set(1, going, new);
                     fs::rename(&from, to).unwrap();
                     lists.overlay.end(1, vec![from]);
+                    // Nobody moves a file twice while its folder is read once
+                    let (before, start) = (looked.load(Relaxed), Instant::now());
+                    while looked.load(Relaxed) == before && start.elapsed().as_secs() < 1 {
+                        std::thread::yield_now();
+                    }
                 }
             });
             let mut last = 0;
@@ -939,6 +948,7 @@ mod tests {
                 let round = name[5..].parse().unwrap();
                 assert!(round >= last, "{round} came after {last}");
                 last = round;
+                looked.fetch_add(1, Relaxed);
             }
         });
     }
@@ -1224,6 +1234,33 @@ mod tests {
         }
         let list = window.search(".txt", BEST_FIRST, None).list;
         assert_eq!(window.names(list, 0, 9), ["b.txt"]);
+    }
+
+    /// Deleting asks first when a result is in such a folder. Somebody can type the whole name too.
+    #[test]
+    fn a_result_in_a_system_folder_is_known_by_every_query() {
+        let folder = sandbox("lists-system-exact");
+        // The sandbox itself is in `AppData`
+        for name in ["one", "two"] {
+            fs::create_dir(folder.join(name)).unwrap();
+            fs::write(folder.join(name).join("config.json"), "").unwrap();
+        }
+        let service = StandIn::start("lists-system-exact", vec![]);
+        let mut window = Window::new(&service);
+        window.folder = folder;
+        drop(service);
+        for query in ["onfig.json", "config.json", "config"] {
+            assert_eq!(window.walk(query).len(), 2);
+            let list = window.search(query, BEST_FIRST, None).list;
+            let all = Some(AllBut {
+                until: 99,
+                except: vec![],
+            });
+            let ids = vec![];
+            let chosen = window.lists.chosen(&Rows { list, ids, all });
+            let system = chosen.iter().filter(|file| file.in_system_folder);
+            assert_eq!((chosen.len(), system.count()), (2, 2), "{query}");
+        }
     }
 
     #[test]

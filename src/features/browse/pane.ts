@@ -17,7 +17,10 @@ export type Step = Source & {
   top: number | null;
 };
 
-/** What went wrong. A function, so it follows the language. */
+/**
+ * What went wrong. A function, so it follows the language. The first line is always there, and the
+ * others come after a click.
+ */
 export type Notice = (text: Text) => string;
 
 type PaneView = {

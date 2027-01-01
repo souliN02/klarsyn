@@ -3,10 +3,10 @@
 
 use std::{
     ffi::OsString,
-    io,
+    io, mem,
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
-    thread,
+    slice, thread,
     time::Duration,
 };
 
@@ -37,7 +37,7 @@ use windows::{
 
 use crate::{
     error::FileError,
-    folder::exactly,
+    folder::{exactly, plain},
     sandbox,
     shell::{on_shell_thread, path_of},
 };
@@ -45,6 +45,8 @@ use crate::{
 /// The files on the clipboard.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Clipped {
+    /// There are none when it is something that looks like files and isn't on a drive, such as a part
+    /// of a zip file.
     pub paths: Vec<PathBuf>,
     /// They move when they are pasted.
     pub is_cut: bool,
@@ -151,8 +153,7 @@ pub fn number() -> u32 {
     unsafe { GetClipboardSequenceNumber() }
 }
 
-/// Whether there is something to paste. It can turn out to be no real file, such as a part of a zip
-/// file, and then `files` has nothing.
+/// Whether there is something to paste.
 pub fn has_files() -> bool {
     let formats = [CF_HDROP.0.into(), format(CFSTR_SHELLIDLIST)];
     // SAFETY: the call takes a number and doesn't open the clipboard.
@@ -175,13 +176,14 @@ fn clipped() -> Answer<Option<Clipped>> {
     // SAFETY: the thread is ready for it.
     let data = patiently(|| unsafe { OleGetClipboard() })?;
     let paths = paths_in(&data);
-    if paths.is_empty() {
+    if paths.is_empty() && !has_files() {
         return Ok(None);
     }
     let paths = paths.iter().map(|path| with_long_names(path)).collect();
-    let effect = with_memory(&data, format(CFSTR_PREFERREDDROPEFFECT), first_byte);
+    let effect = with_memory(&data, format(CFSTR_PREFERREDDROPEFFECT), bytes_of);
     // Without an answer, or with both, the originals stay
-    let effect = u32::from(effect.flatten().unwrap_or_default());
+    let effect = effect.and_then(|effect| effect.first().copied());
+    let effect = u32::from(effect.unwrap_or_default());
     let is_cut = effect & (DROPEFFECT_MOVE.0 | DROPEFFECT_COPY.0) == DROPEFFECT_MOVE.0;
     Ok(Some(Clipped { paths, is_cut }))
 }
@@ -189,21 +191,15 @@ fn clipped() -> Answer<Option<Clipped>> {
 /// The files that another program hands over, on the clipboard or by dragging. Some of the names can
 /// be short ones, see `with_long_names`. Only for a thread that was set up for the shell.
 pub(crate) fn paths_in(data: &IDataObject) -> Vec<PathBuf> {
-    let paths = with_memory(data, CF_HDROP.0.into(), |memory| listed(HDROP(memory.0)));
+    let paths = with_memory(data, CF_HDROP.0.into(), |memory| {
+        let is_whole = is_whole(&bytes_of(memory));
+        is_whole.then(|| listed(HDROP(memory.0)))
+    });
     // On a drive without short names there is no such list when one of the paths is too long
-    let paths = paths.filter(|paths| !paths.is_empty());
+    let paths = paths.flatten().filter(|paths| !paths.is_empty());
     let paths = paths.or_else(|| items_in(data).ok()).unwrap_or_default();
     let paths = paths.into_iter().map(plain);
     paths.filter(|path| path.is_absolute()).collect()
-}
-
-/// Without the `\\?\` that some programs put before a path.
-fn plain(path: PathBuf) -> PathBuf {
-    let plain = path.to_str().and_then(|path| path.strip_prefix(r"\\?\"));
-    match plain {
-        Some(plain) if !plain.starts_with("UNC") => plain.into(),
-        _ => path,
-    }
 }
 
 fn items_in(data: &IDataObject) -> Answer<Vec<PathBuf>> {
@@ -233,14 +229,38 @@ fn with_memory<T>(data: &IDataObject, format: u32, read: impl FnOnce(HGLOBAL) ->
     }
 }
 
-fn first_byte(memory: HGLOBAL) -> Option<u8> {
-    // SAFETY: the memory is alive, and it is only read when there is a byte in it.
+fn bytes_of(memory: HGLOBAL) -> Vec<u8> {
+    // SAFETY: the memory is alive, and Windows says how much there is of it.
     unsafe {
         let place = GlobalLock(memory).cast::<u8>();
-        let byte = (!place.is_null() && GlobalSize(memory) > 0).then(|| *place);
+        if place.is_null() {
+            return Vec::new();
+        }
+        let bytes = slice::from_raw_parts(place, GlobalSize(memory)).to_vec();
         let _ = GlobalUnlock(memory);
-        byte
+        bytes
     }
+}
+
+/// Windows believes whoever has made the list, and would also look for paths outside of it. That
+/// ends the whole program.
+fn is_whole(list: &[u8]) -> bool {
+    // As in `put_files`
+    let number = |at: usize| {
+        let bytes = list.get(at..at + 4)?;
+        Some(u32::from_le_bytes(bytes.try_into().ok()?))
+    };
+    let (Some(start), Some(is_wide)) = (number(0), number(16)) else {
+        return false;
+    };
+    let paths = list.get(start as usize..).unwrap_or_default();
+    let mut letters = paths.chunks_exact(if is_wide == 0 { 1 } else { 2 });
+    // Every path ends with a zero, and the list with an empty path
+    let mut is_path_over = true;
+    letters.any(|letter| {
+        let is_zero = letter.iter().all(|byte| *byte == 0);
+        mem::replace(&mut is_path_over, is_zero) && is_zero
+    })
 }
 
 fn listed(files: HDROP) -> Vec<PathBuf> {
@@ -271,9 +291,9 @@ pub(crate) fn with_long_names(path: &Path) -> PathBuf {
         let length = GetLongPathNameW(&short, Some(&mut long)) as usize;
         (long, length)
     };
-    // Without the `\\?\` in front. When the file is gone there is no answer
-    match long.get(4..length) {
-        Some(long) => OsString::from_wide(long).into(),
-        None => path.to_owned(),
+    // When the file is gone there is no answer
+    match long.get(..length) {
+        Some(long) if length > 0 => plain(OsString::from_wide(long).into()),
+        _ => path.to_owned(),
     }
 }

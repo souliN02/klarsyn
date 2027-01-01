@@ -605,3 +605,38 @@ test("the menu sorts like the names of the columns", async () => {
     ["best", false],
   ]);
 });
+
+// Found while comparing with sections 11 and 12
+
+test("everything that was left out is named, and not only the first", async () => {
+  const { api, actions, said } = await start();
+  const tell = async (failures: number) => {
+    const failed = [
+      { name: "a.txt", reason: "in_use" as const },
+      { name: "b.txt", reason: { refused: "No." } },
+    ];
+    api.startAction.mockResolvedValueOnce(job(done({ failed, failures })));
+    await actions.start(TO_B);
+    return said()?.split("\n");
+  };
+  const first = `"a.txt" wasn't copied. ${en.reasons.in_use}`;
+  const second = `b.txt: ${en.windowsSays("No.")}`;
+  expect(await tell(2)).toEqual([`${first} ${en.othersFailed(1)}`, second]);
+  // Rust only names the first hundred
+  expect(await tell(5)).toEqual([`${first} ${en.othersFailed(4)}`, second, en.andMore(3)]);
+});
+
+test("Ctrl+Enter never opens files from the results, also not several", async () => {
+  const { api, tabs, does, said } = await start();
+  await tabs.pane.type(".txt");
+  const { list } = tabs.pane;
+  await list.select(0);
+  await does.open_in_tab();
+  expect(api.open).not.toHaveBeenCalled(); // one is shown in its folder
+  await tabs.pane.back();
+  await tabs.pane.list.selectAll();
+  await does.open_in_tab();
+  expect([api.open.mock.calls, said()]).toEqual([[], en.oneAtATime]);
+  await does.open();
+  expect(api.open.mock.calls.length).toBe(3);
+});
