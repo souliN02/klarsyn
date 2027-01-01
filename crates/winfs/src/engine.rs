@@ -454,9 +454,15 @@ impl Sink {
 }
 
 impl Sink_Impl {
-    /// Every file that Windows is going to work on comes here, also those in a folder.
-    fn before(&self, item: Ref<IShellItem>) -> Answer<()> {
-        if let Some(path) = item.as_ref().and_then(path_of) {
+    /// Every file that Windows is going to work on comes here, also those in a folder. `name` is the
+    /// one that it gets. What comes out of the Recycle Bin has a name there that nobody knows.
+    fn before(&self, item: Ref<IShellItem>, name: Option<&PCWSTR>) -> Answer<()> {
+        // SAFETY: Windows gives a text that ends with a zero, or nothing.
+        let name = name.filter(|name| !name.is_null() && !unsafe { name.is_empty() });
+        // SAFETY: as above.
+        let name = name.and_then(|name| unsafe { name.to_string() }.ok());
+        let path = name.map(PathBuf::from);
+        if let Some(path) = path.or_else(|| path_of(item.as_ref()?)) {
             self.progress.is_at(&path);
         }
         self.go_on()
@@ -499,7 +505,7 @@ type Item<'a> = Ref<'a, IShellItem>;
 
 impl IFileOperationProgressSink_Impl for Sink_Impl {
     fn PreDeleteItem(&self, flags: u32, item: Item) -> Answer<()> {
-        self.before(item)?;
+        self.before(item, None)?;
         if self.to_bin && flags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 == 0 {
             if let Some(said) = &self.said {
                 let why = other("Windows would delete it for good");
@@ -514,8 +520,8 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         self.after(item, done, new)
     }
 
-    fn PreMoveItem(&self, _: u32, item: Item, _: Item, _: &PCWSTR) -> Answer<()> {
-        self.before(item)
+    fn PreMoveItem(&self, _: u32, item: Item, _: Item, name: &PCWSTR) -> Answer<()> {
+        self.before(item, Some(name))
     }
 
     #[rustfmt::skip]
@@ -523,8 +529,8 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         self.after(item, done, new)
     }
 
-    fn PreCopyItem(&self, _: u32, item: Item, _: Item, _: &PCWSTR) -> Answer<()> {
-        self.before(item)
+    fn PreCopyItem(&self, _: u32, item: Item, _: Item, name: &PCWSTR) -> Answer<()> {
+        self.before(item, Some(name))
     }
 
     #[rustfmt::skip]
@@ -532,8 +538,8 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         self.after(item, done, new)
     }
 
-    fn PreRenameItem(&self, _: u32, item: Item, _: &PCWSTR) -> Answer<()> {
-        self.before(item)
+    fn PreRenameItem(&self, _: u32, item: Item, name: &PCWSTR) -> Answer<()> {
+        self.before(item, Some(name))
     }
 
     #[rustfmt::skip]
@@ -586,6 +592,10 @@ mod tests {
         check_for_bin, sandbox,
         testing::{self, *},
     };
+
+    fn name_of(path: &Path) -> &str {
+        path.file_name().unwrap().to_str().unwrap()
+    }
 
     // For one file
 
@@ -652,6 +662,8 @@ mod tests {
         let back = restore(back.collect(), &progress);
         assert!(back.iter().all(Result::is_ok), "{back:?}");
         assert_eq!(progress.done(), (9, 10));
+        // The last one, and not by the name that it had in the bin
+        assert_eq!(name_of(&progress.place()), "dead link");
         assert_eq!(tree(&shared), before);
         assert_eq!(read(&shared.join("web.txt:Zone.Identifier")), "ZoneId=3");
         assert_eq!(tree(&outside), beside);
@@ -861,7 +873,7 @@ mod tests {
         });
         let gone = done.iter().filter(|(_, done)| done.is_ok()).count();
         assert!((3..60).contains(&gone), "{gone}");
-        assert!(files.contains(&progress.place()));
+        assert!(name_of(&progress.place()).ends_with(".txt"));
         for (path, done) in &done {
             assert_eq!(is_there(path), done.is_err());
             assert!(matches!(done, Ok(_) | Err(FileError::Stopped)), "{done:?}");

@@ -714,7 +714,9 @@ mod tests {
             "cmd",
             &["/d", "/c", "dir", "/x", &folder.display().to_string()],
         );
-        let short = list.split_whitespace().find(|word| word.contains('~'));
+        // The way to this folder can have short names as well, as on GitHub's machine
+        let is_short = |word: &&str| word.contains('~') && !word.contains('\\');
+        let short = list.split_whitespace().find(is_short);
         let short = folder.join(short.unwrap_or("a folder with a long name"));
         let none = Progress::default();
         for into in [

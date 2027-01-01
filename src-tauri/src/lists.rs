@@ -704,13 +704,16 @@ mod tests {
         actions::AllBut,
         overlay::Coming,
         stand_in::{StandIn, row},
+        testing::long_name,
     };
 
+    /// By its real path, because the app finds files by that. On GitHub's machine the way to it has a
+    /// short name.
     fn sandbox(name: &str) -> PathBuf {
         let folder = std::env::temp_dir().join("klarsyn-sandbox").join(name);
         let _ = fs::remove_dir_all(&folder);
         fs::create_dir_all(&folder).unwrap();
-        folder
+        long_name(&folder)
     }
 
     /// Nobody to ask, which is how it is while the service isn't running.
@@ -891,12 +894,29 @@ mod tests {
         lists.overlay.set(2, vec![a, b.clone()], new);
         check().unwrap();
         assert_eq!(rows(&lists, list), [pending(1, "a"), pending(4, "B")]);
+        assert_eq!(check(), None);
         fs::rename(b, folder.join("B")).unwrap();
         check();
         assert_eq!(rows(&lists, list), [pending(1, "a"), pending(4, "B")]);
         lists.overlay.end(2, vec![]);
         check().unwrap();
         assert_eq!(rows(&lists, list), [there(1, "a"), there(4, "B")]);
+    }
+
+    /// Its path ends with a `\`, and no other one does.
+    #[test]
+    fn files_go_out_of_the_top_of_a_drive_and_come_to_it() {
+        let overlay = Overlay::default();
+        let [old, new] = [r"C:\old", r"C:\new"].map(PathBuf::from);
+        overlay.set(1, vec![old], vec![coming(new)]);
+        let listed = Listed {
+            name: "old".into(),
+            ..coming(PathBuf::new()).listed
+        };
+        let mut files = vec![named(listed, &ShownNames::new())];
+        let missing = overlay.now().mark_folder(Path::new(r"C:\"), &mut files);
+        assert!(files[0].is_going);
+        assert_eq!(missing[0].name, "new");
     }
 
     #[tokio::test]

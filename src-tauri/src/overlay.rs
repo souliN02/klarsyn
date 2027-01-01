@@ -53,8 +53,9 @@ struct Gone {
 }
 
 /// Windows doesn't care about capitals, and a folder can be open under another spelling.
-// shortcut: in a folder where capitals do count, deleting `a` hides `A` too until the job ends. Ask
-// Windows which folders those are when somebody has them
+// shortcut: in a folder where capitals do count, deleting `a` hides `A` too until the job ends. And a
+// file that is reached in two ways, such as through a link, is two files here. Ask Windows when
+// somebody has either of them
 fn key(path: &Path) -> String {
     let path = path.display().to_string().to_lowercase();
     path.trim_end_matches('\\').to_owned()
