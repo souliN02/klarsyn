@@ -55,6 +55,8 @@ function whatFailed(text: Text, kind: Kind, { failed, failures }: Outcome) {
   if (!first) return "";
   const { name, reason } = first;
   const why = typeof reason === "object" ? text.windowsSays(reason.refused) : text.reasons[reason];
+  // It is about the folder that everything should go to, or about the job itself
+  if (name === "") return reason === "gone" ? text.goneFolder : why;
   const others = failures > 1 ? [text.othersFailed(failures - 1)] : [];
   return [text.notDone[kind](name), why, ...others].join(" ");
 }
@@ -106,7 +108,10 @@ export class Actions extends Store<ActionsView> {
    * field, and the list can be somewhere else by now.
    */
   saveName = async (list: List, since?: number, naming = list.view.naming) => {
-    if (!naming || naming.state === "saving") return;
+    // The field that loses the keys saves as well, and it can have been drawn before this began
+    const now = list.view.naming;
+    const isSaving = now?.state === "saving" && now.path === naming?.path;
+    if (!naming || naming.state === "saving" || isSaving) return;
     const { path, typed } = naming;
     // Windows takes no notice of spaces around a name either
     const name = typed.trim();
@@ -194,15 +199,17 @@ export class Actions extends Store<ActionsView> {
     const all = [...this.#going.values()];
     const isSlow = ({ job, since }: Going) =>
       job.stage.is !== "asking" && performance.now() - since > SLOW;
-    const [asked = null] = all.flatMap(({ job: { id, stage }, isStopped }) =>
+    const asking = all.flatMap(({ job: { id, stage }, isStopped }) =>
       stage.is === "asking" && !isStopped ? [{ job: id, question: stage.question }] : [],
     );
+    // Somebody can have the mouse on "Delete" already, so no other job may ask in its place
+    const asked = asking.find(({ job }) => job === this.view.asked?.job) ?? asking[0] ?? null;
     const jobs = all.map(({ job }) => job);
     this.show({ jobs, slow: all.filter(isSlow).map(({ job }) => job), asked });
   }
 
   async #finish({ action, list, startedAt, job }: Going, outcome: Outcome) {
-    const { made, failures, was_stopped } = outcome;
+    const { made, failures, was_stopped, can_undo } = outcome;
     const { id, kind } = job;
     this.#going.delete(id);
     this.#tell();
@@ -211,10 +218,13 @@ export class Actions extends Store<ActionsView> {
     const isNaming =
       action.do === "rename" && naming?.state === "saving" && naming.path === action.path;
     // Before the first file was touched there is nothing to say about one that was stopped
-    const wasStopped = was_stopped && (job.stage.is === "working" || made.length > 0);
+    const wasStopped = was_stopped && (job.stage.is === "working" || can_undo);
+    const isLost = kind === "delete" || kind === "undo";
+    const whatIsLeft = (text: Text) =>
+      can_undo || isLost ? text.stopped[kind] : text.stoppedBefore;
     if (failures > 0 || wasStopped) {
       this.#screen.pane.tell((text) =>
-        [wasStopped ? text.stopped[kind] : "", whatFailed(text, kind, outcome)].join(" ").trim(),
+        [wasStopped ? whatIsLeft(text) : "", whatFailed(text, kind, outcome)].join(" ").trim(),
       );
     }
     const isThere = list.chosenAt <= startedAt && this.#lists().includes(list);

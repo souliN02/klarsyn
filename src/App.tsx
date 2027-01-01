@@ -150,6 +150,9 @@ function Window({ tabs, choices, service, actions, drag }: WindowProps) {
     const onKey = (event: globalThis.KeyboardEvent) => {
       const wanted = shortcut(event, event.target instanceof HTMLInputElement);
       if (!wanted) return;
+      // The keys are on a tab, a folder in the sidebar or a button, and not on the files
+      const isOnButton = event.target instanceof Element && event.target.closest("button");
+      if (isOnButton && (wanted === "recycle" || wanted === "delete")) return;
       event.preventDefault();
       // While a question is open, nothing behind it may change
       if (actions.view.asked) return;

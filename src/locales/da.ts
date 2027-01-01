@@ -179,6 +179,7 @@ export const da: Text = {
     new: "Stoppet.",
     undo: "Stoppet. Det, der nåede at blive fortrudt, er stadig fortrudt.",
   },
+  stoppedBefore: "Stoppet, før der skete noget.",
   notDone: {
     copy: (name) => `"${name}" blev ikke kopieret.`,
     move: (name) => `"${name}" blev ikke flyttet.`,
@@ -195,6 +196,8 @@ export const da: Text = {
     full: "Der er ikke plads nok på drevet. Skaf mere plads, og prøv igen.",
     exists: "Navnet er allerede brugt i mappen. Vælg et andet.",
     into_itself: "En mappe kan ikke lægges ind i sig selv. Vælg en anden mappe.",
+    still_going:
+      "Den sidste handling er stadig i gang. Vent, til den er færdig, eller stop den nederst til højre.",
     bad_name:
       'Windows tillader ikke det navn. Undgå \\ / : * ? " < > | og et punktum til sidst, eller vælg et andet.',
   },

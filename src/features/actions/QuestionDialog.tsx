@@ -23,8 +23,9 @@ export function QuestionDialog({ actions, onDone }: QuestionDialogProps) {
   const { job, question } = asked;
   return (
     <Dialog
-      // The next question of the same kind stays in this dialog, so nothing flickers
-      key={`${job} ${question.about}`}
+      // The next question of the same kind stays in this dialog, so nothing flickers. With another
+      // reason to delete for good, the way out gets the focus again
+      key={`${job} ${question.about} ${"why" in question ? question.why : ""}`}
       question={question}
       onAnswer={(answer, forAll) => actions.answer(job, answer, forAll)}
       onStop={() => actions.stop(job)}
@@ -57,7 +58,11 @@ function Dialog({ question, onAnswer, onStop }: DialogProps) {
       ref={dialog}
       aria-labelledby="question"
       onClose={onStop}
-      onKeyDown={(event) => event.stopPropagation()}
+      onKeyDown={(event) => {
+        event.stopPropagation();
+        // Held down, it would also answer the next question, which nobody has read
+        if (event.key === "Enter" && event.repeat) event.preventDefault();
+      }}
       className="glass glass-over-content m-auto w-130 select-none max-w-[calc(100vw-32px)] rounded-pane p-5 text-ink opacity-0 transition-opacity duration-150 backdrop:bg-body-tint open:opacity-100 motion-reduce:transition-none starting:open:opacity-0"
     >
       {question.about === "same_name" ? (
@@ -177,7 +182,6 @@ function Danger({ question, onGoOn, children }: DangerProps) {
               {name}
             </li>
           ))}
-          {files > names.length && <li aria-hidden>…</li>}
         </ul>
       )}
       {/* The way out is the first button for the browser too, so it always gets the focus */}

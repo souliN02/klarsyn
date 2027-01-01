@@ -42,6 +42,7 @@ export const done = (more: Partial<Outcome> = {}): Job["stage"] => ({
   failed: [],
   failures: 0,
   was_stopped: false,
+  can_undo: false,
   ...more,
 });
 

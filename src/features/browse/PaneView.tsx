@@ -112,6 +112,7 @@ export function PaneView(props: PaneViewProps) {
       return;
     }
     // The menu key, or Shift+F10, which come from whatever has the keys
+    list.keepSelection();
     const area = event.currentTarget.getBoundingClientRect();
     const place = document.getElementById(rowId(list.view.list, list.view.cursor));
     const { left, bottom } = place?.getBoundingClientRect() ?? area;

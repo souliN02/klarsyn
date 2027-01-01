@@ -414,8 +414,10 @@ export class List extends Store<ListView> {
 
   selectAll = () => {
     this.#choose();
+    const { list } = this.view;
     const select = async () => {
       await this.#complete();
+      if (list !== this.view.list) return; // somebody has typed something else meanwhile
       this.show({ selection: everything(this.#newest, this.view.rows) });
     };
     this.#selecting = select();
@@ -430,9 +432,17 @@ export class List extends Store<ListView> {
   /** A right-click on a row. The selection stays when this row is a part of it. */
   point = (row: number) => {
     const entry = this.row(row);
-    if (entry && isSelected(this.view.selection, entry.id)) this.#choose();
-    else this.select(row);
+    if (!entry || !isSelected(this.view.selection, entry.id)) {
+      this.select(row);
+      return;
+    }
+    this.#choose();
+    this.#reached = entry;
+    this.show({ cursor: row });
   };
+
+  /** Somebody is going to do something with what is selected now, so new files don't change that. */
+  keepSelection = () => this.#choose();
 
   /**
    * The selected rows, for whatever is done with them, or nothing. Whoever presses Ctrl+A and
@@ -440,9 +450,12 @@ export class List extends Store<ListView> {
    * same key again would mean a file that nobody has chosen.
    */
   chosen = async (): Promise<Rows | null> => {
+    const { list } = this.view;
     await this.#selecting;
+    // Whoever has typed something else meanwhile didn't mean any of the new results
+    if (list !== this.view.list) return null;
     this.#hasChosen = true;
-    const { list, selection } = this.view;
+    const { selection } = this.view;
     return sizeOf(selection) > 0 ? rowsOf(list, selection) : null;
   };
 

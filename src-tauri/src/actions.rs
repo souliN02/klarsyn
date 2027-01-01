@@ -134,6 +134,8 @@ pub struct Outcome {
     /// How many were left out in all.
     pub failures: usize,
     pub was_stopped: bool,
+    /// Ctrl+Z takes back what was done.
+    pub can_undo: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -159,6 +161,8 @@ pub enum Reason {
     Exists,
     /// A folder can't go into itself.
     IntoItself,
+    /// An action that was started later isn't done yet, so nobody means an older one.
+    StillGoing,
     /// Windows doesn't allow this name.
     BadName,
     /// What Windows says about it, in the language of Windows.

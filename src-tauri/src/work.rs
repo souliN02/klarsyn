@@ -83,8 +83,9 @@ impl<'a> Work<'a> {
     pub fn run(mut self, action: Action) {
         let done = self.act(action);
         self.outcome.was_stopped |= done.is_err();
+        self.outcome.can_undo = !self.events.is_empty();
         // Whoever hears that the job is done can undo it from then on
-        self.remember();
+        self.remember(self.running.id);
         self.shared.has_taken(&self.gone);
         self.shared.overlay.end(self.running.id, self.gone);
         self.running.set_stage(Stage::Done(self.outcome));
@@ -92,10 +93,10 @@ impl<'a> Work<'a> {
     }
 
     /// Puts what was done on the list for Ctrl+Z.
-    pub fn remember(&mut self) {
+    pub fn remember(&mut self, job: u32) {
         let events = take(&mut self.events);
         if !events.is_empty() {
-            lock(&self.shared.done).push(events);
+            lock(&self.shared.done).push((job, events));
         }
     }
 
@@ -185,12 +186,15 @@ impl<'a> Work<'a> {
             self.outcome.was_stopped = true;
             return;
         }
+        self.fail_as(path, why.into());
+    }
+
+    /// Without a name it is about the job itself, or about the folder that everything should go to.
+    fn fail_as(&mut self, path: &Path, reason: Reason) {
         self.outcome.failures += 1;
         if self.outcome.failed.len() < MOST_FAILED {
-            self.outcome.failed.push(Failed {
-                name: name_of(path),
-                reason: why.into(),
-            });
+            let name = name_of(path);
+            self.outcome.failed.push(Failed { name, reason });
         }
     }
 
@@ -240,7 +244,7 @@ impl Work<'_> {
             Ok(Some(clipped)) => clipped,
             Ok(None) => return Ok(()),
             Err(why) => {
-                self.fail(into, why);
+                self.fail(Path::new(""), why);
                 return Ok(());
             }
         };
@@ -269,7 +273,7 @@ impl Work<'_> {
         let mut plan = match plan {
             Ok(plan) => plan,
             Err(why) => {
-                self.fail(into, why);
+                self.fail(Path::new(""), why);
                 return Ok(());
             }
         };
@@ -516,14 +520,7 @@ impl Work<'_> {
         if files.is_empty() {
             return Ok(());
         }
-        let system = files.iter().filter(|file| file.in_system_folder);
-        let system: Vec<&Path> = system.map(|file| &*file.path).collect();
-        if !system.is_empty() {
-            self.ask(Question::SystemFiles {
-                files: system.len(),
-                names: first_names(&system),
-            })?;
-        }
+        self.ask_about_system(&files)?;
         let mut paths = files.into_iter().map(|file| file.path).collect();
         self.hide(&mut paths);
         let (checked, _) = self.check_for_bin(&mut paths, true)?;
@@ -546,7 +543,24 @@ impl Work<'_> {
                 Err(why) => self.fail_to_take(&path, why),
             }
         }
+        if !checked.others.is_empty() {
+            // From here on nothing comes back with Ctrl+Z, and the window must say so
+            self.running.set_kind(Kind::Delete);
+        }
         self.delete_all(checked.others.into_iter().map(|(path, ..)| path))
+    }
+
+    /// Ctrl+A in the results reaches the folders of programs all over the drive.
+    fn ask_about_system(&self, files: &[Chosen]) -> Done {
+        let system = files.iter().filter(|file| file.in_system_folder);
+        let system: Vec<&Path> = system.map(|file| &*file.path).collect();
+        if !system.is_empty() {
+            self.ask(Question::SystemFiles {
+                files: system.len(),
+                names: first_names(&system),
+            })?;
+        }
+        Ok(())
     }
 
     /// The only way to the Recycle Bin.
@@ -600,7 +614,9 @@ impl Work<'_> {
     }
 
     fn delete(&mut self, items: Items) -> Done {
-        let files = self.files_to_take(items).into_iter();
+        let files = self.files_to_take(items);
+        self.ask_about_system(&files)?;
+        let files = files.into_iter();
         // Nobody has to agree to lose what isn't there
         let (mut paths, missing): (Vec<_>, Vec<_>) =
             files.map(|file| file.path).partition(|path| is_there(path));
@@ -696,7 +712,12 @@ impl Work<'_> {
     fn undo(&mut self) -> Done {
         let shared = self.shared.clone();
         let _only_this_one = lock(&shared.undoing);
-        let Some(mut events) = lock(&shared.done).pop() else {
+        let last = lock(&shared.done).last().map(|(job, _)| *job);
+        if shared.is_newer_going(last.unwrap_or_default()) {
+            self.fail_as(Path::new(""), Reason::StillGoing);
+            return Ok(());
+        }
+        let Some((job, mut events)) = lock(&shared.done).pop() else {
             return Ok(());
         };
         // These come back, and whoever takes them away after that must hear when one is missing
@@ -706,7 +727,7 @@ impl Work<'_> {
         left.extend(events.into_iter().rev());
         left.reverse();
         self.events = left;
-        self.remember();
+        self.remember(job);
         done
     }
 
@@ -1004,8 +1025,9 @@ fn item(path: &Path, listed: &Listed) -> Item {
 }
 
 fn first_names(paths: &[&Path]) -> Vec<String> {
-    let first = paths.iter().take(MOST_NAMES);
-    first.map(|path| name_of(path)).collect()
+    let first = paths.iter().take(MOST_NAMES).map(|path| name_of(path));
+    let has_more = paths.len() > MOST_NAMES;
+    first.chain(has_more.then(|| "…".to_owned())).collect()
 }
 
 type Unfit = (PathBuf, Measured, NoBin);

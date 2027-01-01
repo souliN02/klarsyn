@@ -28,6 +28,8 @@ export function SearchField(props: SearchFieldProps) {
   const { onPasteFiles } = props;
   const { text } = useLanguage();
   const field = useRef<HTMLInputElement>(null);
+  /** The last key is held down, which would paste the same files again and again. */
+  const isHeld = useRef(false);
   useImperativeHandle(focus, () => () => field.current?.select());
 
   return (
@@ -49,11 +51,14 @@ export function SearchField(props: SearchFieldProps) {
         autoComplete="off"
         spellCheck={false}
         onChange={(event) => onType(event.target.value, event.nativeEvent.timeStamp)}
-        onKeyDown={onKeyDown}
+        onKeyDown={(event) => {
+          isHeld.current = event.repeat;
+          onKeyDown(event);
+        }}
         onPaste={(event) => {
           if (!areFiles(event.clipboardData.types)) return;
           event.preventDefault();
-          onPasteFiles();
+          if (!isHeld.current) onPasteFiles();
         }}
         className="h-full min-w-0 flex-1 truncate bg-transparent px-2.5 outline-none select-text placeholder:text-ink"
       />

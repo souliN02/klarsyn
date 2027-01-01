@@ -14,4 +14,8 @@ failed: Array<Failed>,
 /**
  * How many were left out in all.
  */
-failures: number, was_stopped: boolean, };
+failures: number, was_stopped: boolean, 
+/**
+ * Ctrl+Z takes back what was done.
+ */
+can_undo: boolean, };

@@ -201,9 +201,12 @@ export class Pane extends Store<PaneView> {
   };
 
   /** Whoever types fast presses Enter before the rows are there, and must not get an older one. */
-  chosen = async () => {
+  chosen = async () => (await this.settled()).current();
+
+  /** The list with the answer to everything that was typed so far. */
+  settled = async () => {
     await this.#searched;
-    return this.list.current();
+    return this.list;
   };
 
   #search() {

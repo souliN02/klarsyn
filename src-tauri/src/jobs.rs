@@ -47,8 +47,9 @@ pub struct Jobs(Arc<Shared>);
 
 pub struct Shared {
     known: Mutex<Known>,
-    /// What was done, with one group for every action. The last one is undone first.
-    pub done: Mutex<Vec<Vec<Event>>>,
+    /// What was done, with the number of the job and one group for every action. The last one is
+    /// undone first.
+    pub done: Mutex<Vec<(u32, Vec<Event>)>>,
     /// Only one action is undone at a time, because each of them needs the files to be where the one
     /// before it has left them.
     pub undoing: Mutex<()>,
@@ -221,6 +222,14 @@ fn fits(question: &Question, answer: Answer) -> bool {
 }
 
 impl Shared {
+    /// Whether a job that was started after this one isn't done yet. Whoever presses Ctrl+Z means the
+    /// last thing they did, and may not lose what they did before it.
+    pub fn is_newer_going(&self, job: u32) -> bool {
+        let known = lock(&self.known);
+        let mut newer = known.jobs.iter().filter(|other| other.id > job);
+        newer.any(|other| other.kind() != Kind::Undo && !other.is_over())
+    }
+
     pub fn has_taken(&self, files: &[PathBuf]) {
         let mut gone = lock(&self.gone);
         gone.retain(|(since, _)| since.elapsed() < JUST_NOW);
@@ -1094,7 +1103,7 @@ mod tests {
         let mut work = Work::new(desk.jobs.0.clone(), running, &app);
         let put = desk.put(r"from\x", "x", crate::plan::Way::Copy);
         work.replace(put, desk.at("x"), &HashSet::new());
-        work.remember();
+        work.remember(0);
         assert_eq!(desk.lines(), before);
         assert!(lock(&desk.jobs.0.done).is_empty());
         assert_eq!(lock(&desk.jobs.0.binned).len(), 1);
@@ -1244,7 +1253,7 @@ mod tests {
             desk.put("g", r"to\g", MoveByCopying),
             Err(FileError::Exists)
         ));
-        work.remember();
+        work.remember(0);
         assert_eq!(desk.undo().failures, 0);
         assert_eq!(desk.lines(), [r"f\", r"f\x", r"g", r"g (2)=to\g", r"to\"]);
     }

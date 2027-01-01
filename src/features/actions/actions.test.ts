@@ -271,18 +271,19 @@ test("what couldn't be done is told, with the reason and how many others there w
 
 test("a job that was stopped says what is left of it, but not when nothing was done", async () => {
   const { api, actions, said } = await start();
-  const wasStopped = done({ was_stopped: true });
-  const stop = async (stage: Job["stage"]) => {
+  const wasStopped = done({ was_stopped: true, can_undo: true });
+  const stop = async (stage: Job["stage"], outcome = done({ was_stopped: true })) => {
     api.startAction.mockResolvedValueOnce(job(stage));
     await actions.start(TO_B);
-    api.jobs.mockResolvedValueOnce([job(wasStopped)]);
+    api.jobs.mockResolvedValueOnce([job(outcome)]);
     await actions.stop(1);
     await vi.waitFor(() => expect(actions.view.jobs).toEqual([]));
     return said();
   };
   expect(await stop({ is: "asking", question: sameName })).toBeUndefined();
   expect(await stop({ is: "looking" })).toBeUndefined();
-  expect(await stop(working(3))).toBe(en.stopped.copy);
+  expect(await stop(working(3), wasStopped)).toBe(en.stopped.copy);
+  expect(await stop(working(3))).toBe(en.stoppedBefore);
 });
 
 test("a new folder gets its name right away, and then it is selected under that", async () => {

@@ -3,4 +3,4 @@
 /**
  * Why something wasn't done.
  */
-export type Reason = "in_use" | "forbidden" | "gone" | "full" | "exists" | "into_itself" | "bad_name" | { "refused": string };
+export type Reason = "in_use" | "forbidden" | "gone" | "full" | "exists" | "into_itself" | "still_going" | "bad_name" | { "refused": string };

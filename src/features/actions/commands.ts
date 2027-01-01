@@ -74,7 +74,7 @@ export function commands({
 
   const withChosen = (act: (items: Items, pane: Pane) => unknown) => async () => {
     const { pane } = tabs;
-    const rows = await pane.list.chosen();
+    const rows = await (await pane.settled()).chosen();
     if (rows) await act({ rows }, pane);
   };
 
@@ -88,10 +88,11 @@ export function commands({
   const withOne =
     (act: (path: string, pane: Pane) => unknown, none?: () => Promise<void>) => async () => {
       const { pane } = tabs;
-      const rows = await pane.list.chosen();
+      const list = await pane.settled();
+      const rows = await list.chosen();
       if (!rows) return none?.();
-      const { selection } = pane.list.view;
-      const entry = pane.list.current();
+      const { selection } = list.view;
+      const entry = list.current();
       if (sizeOf(selection) > 1) pane.tell((text) => text.oneAtATime);
       else if (entry && isSelected(selection, entry.id)) await act(entry.path, pane);
     };

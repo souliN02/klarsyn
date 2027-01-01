@@ -185,6 +185,7 @@ export const en = {
     new: "Stopped.",
     undo: "Stopped. What was undone before that stays undone.",
   } satisfies Record<Kind, string>,
+  stoppedBefore: "Stopped before anything was done.",
   notDone: {
     copy: (name: string) => `"${name}" wasn't copied.`,
     move: (name: string) => `"${name}" wasn't moved.`,
@@ -201,6 +202,8 @@ export const en = {
     full: "There isn't enough room on the drive. Make some and try again.",
     exists: "That name is already in this folder. Choose another one.",
     into_itself: "A folder can't be put into itself. Choose another folder.",
+    still_going:
+      "The last action is still going on. Wait until it is done, or stop it at the bottom right.",
     bad_name:
       "Windows doesn't allow that name. Leave out \\ / : * ? \" < > | and a dot at the end, or choose another one.",
   } satisfies Record<Exclude<Reason, object>, string>,
