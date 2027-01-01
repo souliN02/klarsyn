@@ -651,21 +651,22 @@ None of these use Ctrl+Alt, because that is AltGr on a Danish keyboard and Ctrl+
 ### Safety rules
 
 1. **Development builds can't touch real files.** Every file action first calls one check in `winfs`, which refuses anything outside `%TEMP%\klarsyn-sandbox`, also when a link in the sandbox leads out of it. The only build without that limit is the one from `npm run release`, which turns on the cargo feature `real-files`. Klarsyn's own settings and databases (section 15) are not file actions, but development builds keep them in the sandbox too, so they don't change those of the installed app.
-2. Delete means the Recycle Bin. If Windows can't put the files there, because they are too big, have a path over 260 characters or are on a USB stick, ask before going on. Klarsyn finds that out before it calls Windows, because Windows doesn't always say it.
-3. Shift+Delete asks first, with the number of files, their size and the first names. Cancel is the default button.
+2. Delete means the Recycle Bin. If Windows can't put the files there, because they are too big, have a path over 260 characters or are on a USB stick, ask before going on. Also ask when a folder in them can't be read, because then nobody knows how large it is. Klarsyn finds that out before it calls Windows, because Windows doesn't always say it.
+3. Shift+Delete asks first, with the number of files, their size and the first names. Cancel is the default button. Here and in rule 2, a yes only counts for what was there when the question was asked. A chosen file that was changed since then stays. So does a new file in a chosen folder, and the folder with it.
 4. Never overwrite without asking. Offer Replace, Keep both and Skip, show size and date of both files, and offer the same answer for the rest. Folders with the same name are put together, as in Explorer, and only the files that are in both are asked about. A replaced file goes to the Recycle Bin first.
 5. Never follow links when copying or deleting folders. Deleting a junction removes the link and leaves the target alone. The copy of a link is a link to the same place.
-6. A move to another drive deletes the original only after the whole copy has succeeded and every file in it was compared with its copy. When something in a folder can't be copied, the original stays whole.
+6. A move to another drive deletes the original only after the whole copy has succeeded and every file in it was compared with its copy. Each file is compared once more right before it goes, and nobody can begin to write in it meanwhile. When something in a folder can't be copied or deleted, the original stays whole, and the window says that it was only copied. Folders that are put together go file by file, so there only the files that can't go stay behind.
 7. Everything except permanent delete can be undone with Ctrl+Z.
-8. Deleting search results asks first when some of them are under "System and app folders". Ctrl+A reaches the folders of programs all over the drive.
+8. Deleting search results asks first when some of them are in the system and app folders of section 6, also when they are at the top of the list because their name is exactly what was typed. Ctrl+A reaches the folders of programs all over the drive.
+9. Two jobs never work on the same files. What another job is still busy with is left alone, and the window says so. That goes for a folder with one such file in it too. A job that is nearly done is waited for, up to a second.
 
 ### Who does what
 
 | Job | Who | Why |
 |---|---|---|
-| The Recycle Bin and back, moving on the same drive | `IFileOperation` on its own STA thread, the engine that Explorer uses | Files get the permissions of the folder they come to. A plain rename keeps the old ones |
+| The Recycle Bin and back, moving on the same drive | `IFileOperation` on its own STA thread, the engine that Explorer uses | Files get the permissions of the folder they come to. A plain rename keeps the old ones, and Klarsyn does that with names and paths that this engine can't work with |
 | Copying, moving to another drive, deleting for good, renaming, new folders and files | Our own code, with `\\?\` paths | Every name and every length works, links stay links, and nothing can be overwritten: `CopyFileExW` and `MoveFileExW` are told to fail when the name exists |
-| What needs admin rights | Our own code is refused, and then `IFileOperation` does the same thing with `FOFX_SHOWELEVATIONPROMPT` | Windows asks for the rights |
+| What needs admin rights | Our own code is refused, and then `IFileOperation` does the same thing with `FOFX_SHOWELEVATIONPROMPT` | Windows asks for the rights, once for everything that was refused. After a no it doesn't ask again in the same action. Two cases still ask for every file: replacing, and moving from another drive. A protected original on its way to another drive is only copied |
 
 `IFileOperation` has traps that its documentation doesn't mention. All of these were tried on Windows 11, build 26300:
 
@@ -674,16 +675,19 @@ None of these use Ctrl+Alt, because that is AltGr on a Danish keyboard and Ctrl+
 | Files that are too big for the Recycle Bin, alone or together | `PreDeleteItem` says "to the Recycle Bin", and then the first one is **deleted for good** | Add up the sizes and compare them with `MaxCapacity` under `HKCU\...\Explorer\BitBucket\Volume` first. Always set `FOF_WANTNUKEWARNING` too, so Windows asks if our check ever misses something |
 | A path over 260 characters, also of a file deep in a folder | It can't go to the Recycle Bin | Look for it first, and ask |
 | The name exists already | It overwrites it, because `FOF_NOCONFIRMATION` says yes to everything | Always set `FOF_RENAMEONCOLLISION` |
+| A folder gets a name that is taken, while a file in it is open for a moment | `MoveFileExW` says "access denied" and not "exists". The engine then waits, and makes up another name | Look for the name before the engine is asked. Always use the place that it gives back, or Ctrl+Z takes somebody else's file |
+| Somebody says no to admin rights | The same answer as after a stop | It is a no when nobody has stopped the job |
 | Copying a junction | It copies what the junction leads to. For a junction in a folder it makes an empty folder | Copy links with `CreateDirectoryExW` and `COPY_FILE_COPY_SYMLINK` |
 | `nul`, and names that end in a dot or a space | It doesn't find them | Our own code. They can't go to the Recycle Bin, so ask |
 | `page.htm` has a folder `page_files` beside it | The folder goes along without a word | `FOF_NO_CONNECTED_ELEMENTS` |
 | A file comes back from the Recycle Bin | A small `$I` file stays behind in the bin's folder, also after Windows' own Restore | Nothing. Tests remove the ones they have made |
 
-And two in the clipboard and in dragging:
+And three in the clipboard and in dragging:
 
 | Case | What happens | So |
 |---|---|---|
 | Explorer gives files with a path over 259 characters | They have short names, such as `KONOMI~1.TXT`, and a copy would be called that | Ask Windows for the long names of everything that is pasted or dropped |
+| A program gives a list of files that is broken | `DragQueryFileW` reads outside of it, and that ends the whole program | Check the list before Windows reads it |
 | Files are dropped in Explorer, and it has a question | Our window stands still until somebody has answered | Our data object says with `IDataObjectAsyncCapability` that others may take their time |
 
 ### How an action runs
@@ -696,10 +700,14 @@ Every action is a job on its own worker thread, so a long copy is never in the w
 | `jobs()` | all jobs and how far they are. The window asks ten times a second while there are any |
 | `answer_job(job, answer, for_all)` | nothing |
 | `stop_job(job)` | nothing |
+| `put_on_clipboard(items, is_cut)`, `copy_paths(items)` | nothing |
+| `can_paste()` | whether there are files on the clipboard |
+| `start_drag(items)` | nothing, when the files were dropped somewhere or the drag was stopped |
+| `aim(folder)` | nothing, when it is known what a drop on this folder does |
 
 1. **Look.** Rust turns rows into paths. It finds names that exist already, and files that can't go to the Recycle Bin.
 2. **Ask.** All questions come before the first file is touched.
-3. **Work.** A file that can't be copied, moved or deleted is left out. The others go on, and the window says at the end what was left out and why.
+3. **Work.** A file that can't be copied, moved or deleted is left out. The others go on, and the window says at the end what was left out and why. It shows the first one, and a click shows all of them.
 4. **Remember** what was done, for Ctrl+Z.
 
 - **Rows** disappear or appear at once. New ones are dimmed until they are there, and so are files that were cut. If something fails, the rows come back with the reason.
@@ -707,14 +715,15 @@ Every action is a job on its own worker thread, so a long copy is never in the w
 - **Stopping** lets go of the file that is being copied. What was copied before stays, and Ctrl+Z takes it away.
 - **A second copy** in the same folder is called `Budget (2).xlsx`, and so is the new one after "Keep both".
 - **Closing the window** while something is being copied hides it. The program ends when the job is done. If there is a question or something has failed, the window comes back.
-- **Undo** goes back through what was done, the last thing first. When an old name is taken by then, the file comes back as `Budget (2).xlsx`. What was done is forgotten when Klarsyn closes.
+- **The same key twice** is no mistake, so a second job for the same files and the same place does nothing and says nothing.
+- **Undo** goes back through what was done, the last thing first. That goes by when each action began to change something. While a newer action is still going on, Ctrl+Z only says so, or it would take back something else than somebody means. When an old name is taken by then, the file comes back as `Budget (2).xlsx`. What was done is forgotten when Klarsyn closes.
 
 | What was done | What undo does |
 |---|---|
 | Copied, or made | Puts it in the Recycle Bin |
 | Moved or renamed | Moves it back |
 | Put in the Recycle Bin | Takes it out |
-| Removed a folder that was empty after everything in it was moved | Makes it again |
+| Removed a folder that was empty after everything in it was moved | Makes it again, with the same marks, such as hidden |
 
 ### Copy and paste, drag and drop
 
@@ -955,8 +964,13 @@ All text lives in `locales/en.ts` and `locales/da.ts`. The Danish file has the t
 | Why not to the Recycle Bin | There isn't room for that much in the Recycle Bin. | Der er ikke plads til så meget i papirkurven. |
 | | The Recycle Bin can't keep such a name, or such a long path. | Papirkurven kan ikke gemme sådan et navn eller så lang en sti. |
 | | This drive has no Recycle Bin. | Drevet har ingen papirkurv. |
+| | Windows won't show everything in it, so nobody knows if it fits in the Recycle Bin. | Windows viser ikke alt, hvad der er i den, så ingen ved, om den kan være i papirkurven. |
 | System folders in the results | {n} items are in system and app folders. Windows or some programs may stop working without them. | {n} elementer ligger i system- og programmapper. Windows eller nogle programmer kan holde op med at virke uden dem. |
 | Something was left out | "{name}" wasn't copied. Another program has it open. Close it there and try again. | "{name}" blev ikke kopieret. Et andet program har den åben. Luk den der, og prøv igen. |
+| Another job is busy with it | Klarsyn isn't done with it yet. Wait until the last action is done, and try again. | Klarsyn er ikke færdig med den endnu. Vent, til den sidste handling er færdig, og prøv igen. |
+| It was changed after the question | It was changed in the meantime, so it was left alone. Look at it and try again. | Den er blevet ændret i mellemtiden, så Klarsyn lod den være. Se på den, og prøv igen. |
+| A move ended half way | It was copied, but the original is still there too. | Den er kopieret, men originalen ligger der også stadig. |
+| Pasting what is no file | What was copied isn't a file on a drive. If it is in a zip file, unpack that first. | Det kopierede er ikke en fil på et drev. Ligger det i en zip-fil, så pak den ud først. |
 | Stopped | Stopped. What was copied is still there, and Ctrl+Z takes it away. | Stoppet. Det, der blev kopieret, ligger der stadig. Ctrl+Z fjerner det igen. |
 | While dragging | Move to {folder}, Copy to {folder} | Flyt til {folder}, Kopiér til {folder} |
 
@@ -971,7 +985,7 @@ Bekir reads the Danish lines before release.
 - **`service`:** the trust test from section 7 on a small virtual NTFS drive made with `diskpart`. Pipe tests as a normal user: a second pipe with the same name must fail, too long messages must be refused, and names from another profile must not come back.
 - **Text files for tests:** a `.docx` with a word cut into pieces, a PDF with words split over lines, a scanned PDF without text, one with a password, a broken one, and a very large text file.
 - **React:** Vitest for selection, keys and the search box, including answers that arrive in the wrong order.
-- **GitHub Actions** on `windows-latest` for every pull request, with two jobs side by side: `npm ci` with `npm run check`, and the virtual drive test (`cargo test -p klarsyn-service -- --ignored`). That machine runs as administrator, so the virtual drive works there. On a normal computer that test is skipped. A second workflow builds the installer and tries it, but only when the service or the installer can have changed, because it takes long.
+- **GitHub Actions** on `windows-latest` for every pull request, with two jobs side by side. One runs `npm ci`, `npm run check` and the jobs of the app between two drives. The other one runs the trust test and the tests of files on another drive and on a full one (`cargo test -p klarsyn-service -p klarsyn-winfs -- --ignored`). That machine runs as administrator, so virtual drives work there. On a normal computer those tests are skipped. A second workflow builds the installer and tries it, but only when the service or the installer can have changed, because it takes long.
 
 ---
 

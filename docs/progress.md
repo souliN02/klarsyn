@@ -1,6 +1,6 @@
 # Progress
 
-**Now:** phase 4 is done and waits in a pull request. Phase 5 is next, in a new session, after the merge.
+**Now:** phase 5 is done and waits in a pull request. Phase 6 is next, in a new session, after the merge.
 
 | Phase | State |
 |---|---|
@@ -9,7 +9,7 @@
 | 2 The search window | Done |
 | 3 Browsing | Done |
 | 4 Tabs and two panes | Done |
-| 5 File actions and right-click | |
+| 5 File actions and right-click | Done |
 | 6 Search inside files | |
 | 7 USB and external drives | |
 | 8 Speed | |
@@ -25,7 +25,51 @@
 - **GitHub runs the tests for free,** because the repo is public since 28 December 2026. When it was private, another project had used up the account's minutes.
 - **Trying out a window beside the installed app.** Both use the same browser folder, and WebView2 refuses the second one when its settings are different, such as a debugging port. Give the test its own folder with the environment variable `WEBVIEW2_USER_DATA_FOLDER`.
 - **Trying and measuring the window** goes through WebView2's debugging port. The scripts for typing, scrolling, starting and keys are in `target/drive` on Bekir's laptop. They aren't in git, and `cargo clean` removes them.
-- **The virtual drive test** needs admin rights, so only CI runs it. It prints a seed. The environment variable `KLARSYN_SEED` makes the same random changes again.
+- **The virtual drive tests** need admin rights, so only CI runs them. The one of the service prints a seed. The environment variable `KLARSYN_SEED` makes the same random changes again, also for the random file actions of the app.
+- **A second drive without admin rights.** `subst T: <a folder in the sandbox>` gives that folder a letter, and then Klarsyn takes it for another drive. `subst T: /d` takes the letter away.
+- **A finished app that can't touch real files** comes from `npx tauri build --no-bundle`. The scripts that drive it with the mouse, the keys and a window of Explorer are in `target/e2e` on Bekir's laptop, with the same warning about `cargo clean`.
+- **Windows' engine can ask something itself** when a check of ours is missing, and then a test stands still. Bekir would see that question on his screen. `target/hidden.exe` runs a program on a desktop that nobody sees.
+
+## Phase 5
+
+### Done when
+
+| Line | State |
+|---|---|
+| A test proves that the sandbox check stops writes outside the sandbox | Yes. It tries every function that changes files, in four places outside the sandbox, two of them through a link, and nothing changes there. Another test tries it with `..` in the path |
+| Copy, move, rename, delete, new folder and undo pass every `winfs` test in section 17 | Yes, 71 tests. GitHub's machine runs two more, with a second drive, a full drive and symbolic links. The app also does random copies, moves, renames, deletes and undos on real files, and takes all of them back at the end |
+| Copy and paste, and drag and drop, work both ways with Explorer. Files can be dragged into the other pane, and over a tab to open it | Yes, in the finished app with the real mouse, the real clipboard and a window of Explorer |
+| The keys for file actions work on a Danish keyboard | Yes. All of them were pressed as physical keys on the Danish layout, and the result was looked up on the disk |
+| Deleting a folder that holds a junction leaves the junction's target untouched | Yes, tested for the Recycle Bin and for good |
+| The right-click menu opens within its target | Yes, after 12 ms in a folder with 100,000 files. The target is 50 ms |
+
+The other numbers are in `docs/benchmarks.md`.
+
+### What Bekir chose on 1 January 2027
+
+- Tests may put their own files in his real Recycle Bin, and take them out again.
+- Closing the window during a copy hides it. The program ends when the copy is done, and comes back when it has a question.
+- Deleting search results asks first when some are in system and app folders.
+- Folders with the same name are put together, as in Explorer. Only files that are in both are asked about.
+
+### What came out differently
+
+- **Windows' engine has traps** that nobody has written down. The worst one: a file that is too big for the Recycle Bin is deleted for good, and Windows says "to the Recycle Bin" while it does that. Section 12 has all of them.
+- **Dragging is our own code.** `tauri-plugin-drag` can't offer a copy and a move at the same time, and Tauri doesn't say which keys are held.
+- **Two jobs never work on the same files.** That wasn't in the plan. Without it, somebody could delete a folder that looked empty while its files still waited to be moved.
+- **Ctrl+Z waits** while something newer is going on. Otherwise it would take back what was done before that.
+- **Five reviews at the end** looked for lost files, crashes and things that aren't true, and proved more than 30 mistakes. All of them are fixed, and nearly all have a test now. The worst: a program saves a file while its folder moves to another drive, and the new version is lost.
+- **Mistakes on purpose,** one at a time, to see whether the tests notice. Of 75 in the window code they noticed 55 at first, and of 69 in the Rust code that only looks and shows 61. Now they notice all that matter.
+- **The code that deletes and moves wasn't tried like that.** Running it broken is too dangerous on a laptop with real files. It would need a virtual machine.
+- **Short names.** On GitHub's machine the way to the temporary folder has one (`RUNNER~1`). Tests that compare paths as text fail there and not here. To see that before a push, run them with a `TEMP` that has a long name and is written the short way.
+
+### For later phases
+
+- Not there: redo, files straight from an e-mail or a zip file, and a list that scrolls while files are held at its edge.
+- In a narrow window F7 and F8 go to the other pane, although nobody sees that one.
+- Replacing files in a protected folder asks for admin rights for each of them, until somebody says no.
+- Nobody has tried yet: the question for admin rights, a real USB stick, and a screen with another scale than 100%.
+- Copying and deleting many small files is as fast as Windows' own engine, and no faster. Phase 8 is about that.
 
 ## Phase 4
 
