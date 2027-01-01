@@ -2,6 +2,7 @@ import { expect, test, vi } from "vitest";
 import type { Action } from "../../lib/rust/Action";
 import type { Job } from "../../lib/rust/Job";
 import type { Question } from "../../lib/rust/Question";
+import type { Reason } from "../../lib/rust/Reason";
 import { en } from "../../locales/en";
 import { BY_NAME, done, fakeRust, many } from "../browse/fakeRust";
 import { areFiles, shortcut } from "../browse/keys";
@@ -144,6 +145,20 @@ test("the other pane must be there, and it must show a folder", async () => {
   await other?.type("");
   await does.copy_across();
   expect([said(), asked().length]).toEqual([undefined, 1]);
+  // It is still there, but nobody sees it
+  tabs.unsplit();
+  await does.copy_across();
+  expect([said(), asked().length]).toEqual([en.needsTwoPanes, 1]);
+});
+
+test("copies in another folder don't change what is selected in the results", async () => {
+  const { tabs, does, disk } = await start([A, B]);
+  await tabs.pane.type("a.txt");
+  const { list } = tabs.pane;
+  await list.select(0);
+  await does.copy_across();
+  expect([disk[B], list.view.rows]).toEqual([["a.txt", "x"], 2]);
+  expect([list.current()?.path, sizeOf(list.view.selection)]).toEqual([`${A}\\a.txt`, 1]);
 });
 
 test("new files aren't selected when somebody has selected something else meanwhile", async () => {
@@ -188,6 +203,49 @@ test("a job is followed until it is done, and only a slow one is shown", async (
   } finally {
     vi.useRealTimers();
   }
+});
+
+test("the time that a question waits for an answer doesn't make a job slow", async () => {
+  vi.useFakeTimers();
+  try {
+    const { api, actions } = await start();
+    const [looking, asking] = [job({ is: "looking" }), job({ is: "asking", question: sameName })];
+    api.startAction.mockResolvedValueOnce(looking);
+    api.jobs.mockResolvedValue([looking]);
+    await actions.start(TO_B);
+    await vi.advanceTimersByTimeAsync(700);
+    expect(actions.view.slow).toEqual([looking]);
+    api.jobs.mockResolvedValue([asking]);
+    await vi.advanceTimersByTimeAsync(100);
+    expect([actions.view.slow, actions.view.asked?.job]).toEqual([[], 1]);
+    await vi.advanceTimersByTimeAsync(2000);
+    api.jobs.mockResolvedValue([job(working(1))]);
+    await actions.answer(1, "replace");
+    await vi.advanceTimersByTimeAsync(300);
+    expect([actions.view.jobs.length, actions.view.slow]).toEqual([1, []]);
+    await vi.advanceTimersByTimeAsync(400);
+    expect(actions.view.slow.length).toBe(1);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a job that ends before the window has its number is told too", async () => {
+  const { api, actions, said } = await start();
+  api.startAction.mockResolvedValueOnce(job(working(1)));
+  api.jobs.mockResolvedValue([job(working(1))]);
+  await actions.start(TO_B);
+  const number = later<Job>();
+  api.startAction.mockReturnValueOnce(number.promise);
+  const starting = actions.start(TO_B);
+  api.jobs.mockClear();
+  // Rust says this only once
+  api.jobs.mockResolvedValueOnce([job(working(1)), job(failure("z.txt", "in_use"), 2)]);
+  await vi.waitFor(() => expect(api.jobs).toHaveBeenCalled());
+  number.answer(job(working(0), 2));
+  await starting;
+  await vi.waitFor(() => expect(said()).toContain("z.txt"));
+  expect(actions.view.jobs.map(({ id }) => id)).toEqual([1]);
 });
 
 test("a job that Rust has forgotten goes away, but not one that it can't know yet", async () => {
@@ -254,6 +312,40 @@ test("a question gets one answer, and the next one waits until somebody has seen
   expect(api.stopJob).toHaveBeenCalledWith(1);
 });
 
+test("a second click gives no second answer, whatever Rust was asked before the first", async () => {
+  for (const isLate of [false, true]) {
+    const { api, actions } = await start();
+    const asking = job({ is: "asking", question: sameName });
+    const [before, answering, after] = [later<Job[]>(), later<void>(), later<Job[]>()];
+    api.startAction.mockResolvedValueOnce(asking);
+    api.jobs.mockReturnValueOnce(before.promise).mockReturnValue(after.promise);
+    api.answerJob.mockReturnValueOnce(answering.promise);
+    await actions.start(TO_B);
+    await vi.waitFor(() => expect(api.jobs).toHaveBeenCalledTimes(1));
+    actions.answer(1, "replace");
+    if (isLate) {
+      answering.answer();
+      await vi.waitFor(() => expect(api.jobs).toHaveBeenCalledTimes(2));
+    }
+    before.answer([asking]);
+    await new Promise((done) => setTimeout(done));
+    actions.answer(1, "replace");
+    expect(api.answerJob).toHaveBeenCalledTimes(1);
+  }
+});
+
+test("a reason without a name is about the folder, or about the whole action", async () => {
+  const { api, actions, said } = await start();
+  const tell = async (reason: Reason) => {
+    const failed = [{ name: "", reason }];
+    api.startAction.mockResolvedValueOnce(job(done({ failed, failures: 1 })));
+    await actions.start(TO_B);
+    return said();
+  };
+  expect(await tell("gone")).toBe(en.goneFolder);
+  expect(await tell("not_on_disk")).toBe(en.reasons.not_on_disk);
+});
+
 test("what couldn't be done is told, with the reason and how many others there were", async () => {
   const { api, does, list, said } = await start();
   await list.select(1);
@@ -272,10 +364,14 @@ test("what couldn't be done is told, with the reason and how many others there w
 test("a job that was stopped says what is left of it, but not when nothing was done", async () => {
   const { api, actions, said } = await start();
   const wasStopped = done({ was_stopped: true, can_undo: true });
-  const stop = async (stage: Job["stage"], outcome = done({ was_stopped: true })) => {
-    api.startAction.mockResolvedValueOnce(job(stage));
+  const stop = async (
+    stage: Job["stage"],
+    outcome = done({ was_stopped: true }),
+    kind: Job["kind"] = "copy",
+  ) => {
+    api.startAction.mockResolvedValueOnce(job(stage, 1, kind));
     await actions.start(TO_B);
-    api.jobs.mockResolvedValueOnce([job(outcome)]);
+    api.jobs.mockResolvedValueOnce([job(outcome, 1, kind)]);
     await actions.stop(1);
     await vi.waitFor(() => expect(actions.view.jobs).toEqual([]));
     return said();
@@ -284,6 +380,8 @@ test("a job that was stopped says what is left of it, but not when nothing was d
   expect(await stop({ is: "looking" })).toBeUndefined();
   expect(await stop(working(3), wasStopped)).toBe(en.stopped.copy);
   expect(await stop(working(3))).toBe(en.stoppedBefore);
+  // Some can be gone for good, and nothing brings those back
+  expect(await stop(working(3), undefined, "delete")).toBe(en.stopped.delete);
 });
 
 test("a new folder gets its name right away, and then it is selected under that", async () => {
@@ -295,6 +393,13 @@ test("a new folder gets its name right away, and then it is selected under that"
   await actions.saveName(list);
   expect([disk[A], list.view.naming]).toEqual([["a.txt", "b.txt", "c", "d.txt"], null]);
   expect([selected(list), list.view.cursor, list.view.reveal]).toEqual([["c"], 2, { row: 2 }]);
+});
+
+test("with the same folder in both panes, a new one gets its name where it was made", async () => {
+  const { does, list, other } = await start([A, A]);
+  await does.new_folder();
+  expect([list.view.naming !== null, other.view.naming]).toEqual([true, null]);
+  expect(selected(other)).toEqual([en.nameOfFolder]);
 });
 
 test("a name that is the same or empty changes nothing", async () => {
@@ -310,6 +415,18 @@ test("a name that is the same or empty changes nothing", async () => {
     expect(list.view.naming).toBeNull();
   }
   expect(asked()).toEqual([]);
+  // The cursor alone is not enough, because nothing shows that this file is meant
+  await list.select(0, "move");
+  await does.rename();
+  expect(list.view.naming).toBeNull();
+});
+
+test("a name with a space in front keeps it as long as nobody changes it", async () => {
+  const { does, list, actions, asked } = await start([B], { [B]: [" x.txt"] });
+  await list.select(0);
+  await does.rename();
+  await actions.saveName(list);
+  expect([list.view.naming, asked()]).toEqual([null, []]);
 });
 
 test("what is typed stays when the folder changes, and goes when the file goes", async () => {
@@ -347,6 +464,13 @@ test("a name that can't be used stays in its field, and the pane says why", asyn
   await saving;
   expect([list.view.naming, selected(list)]).toEqual([null, ["d.txt"]]);
   expect(said()).toBe(`"b.txt" wasn't renamed. ${en.reasons.exists}`);
+
+  // When Rust doesn't answer at all, the field doesn't stay there and wait
+  await does.rename();
+  list.changeNaming({ typed: "z.txt" });
+  api.startAction.mockRejectedValueOnce("No.");
+  await actions.saveName(list);
+  expect([list.view.naming, said()]).toEqual([null, en.windowsSays("No.")]);
 });
 
 test("a name is saved also when somebody goes to another tab with it", async () => {
@@ -402,6 +526,17 @@ test("a file in the results is found under its new name, also when the index is 
   expect([list.current()?.path, selected(list)]).toEqual([`${B}\\bud`, ["bud"]]);
 });
 
+test("a result that gets the name of another one is the only one that is selected", async () => {
+  const { tabs, does, actions } = await start([A], { [A]: ["old bud"], [B]: ["bud"] });
+  await tabs.pane.type("bud");
+  const { list } = tabs.pane;
+  await list.select(0);
+  await does.rename();
+  list.changeNaming({ typed: "bud" });
+  await actions.saveName(list);
+  expect([list.current()?.path, sizeOf(list.view.selection)]).toEqual([`${A}\\bud`, 1]);
+});
+
 test("in results there is no folder to put anything in", async () => {
   const { tabs, does, said, asked, api } = await start();
   await tabs.pane.type("a");
@@ -439,6 +574,10 @@ test("the clipboard gets what is selected, and says when another program has it"
   api.putOnClipboard.mockRejectedValueOnce("busy");
   await does.copy();
   expect(said()).toBe(en.clipboardBusy);
+  // What was cut is dimmed at once, and not only at the next look
+  const look = vi.spyOn(api, "checkList");
+  await does.cut();
+  expect(look).toHaveBeenCalled();
 });
 
 test("Enter opens everything that is selected, but not too much", async () => {
@@ -460,6 +599,11 @@ test("Enter opens everything that is selected, but not too much", async () => {
     0,
     1,
   ]);
+  await list.select(1);
+  await list.select(MOST_TO_OPEN, "range");
+  await does.open();
+  expect([said(), api.open.mock.calls.length]).toEqual([undefined, MOST_TO_OPEN]);
+  api.open.mockClear();
   // Folders come in new tabs, after the files
   await list.select(0);
   await list.select(1, "toggle");

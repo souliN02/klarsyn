@@ -475,7 +475,7 @@ export class List extends Store<ListView> {
         await this.check();
       }
       const found = await this.#find(list, wanted);
-      const row = Math.min(...found.map(([, row]) => row));
+      const row = found[0]?.[1] ?? 0; // from top to bottom
       const entry =
         found.length > 0 && (this.row(row) ?? (await this.#api.listRows(list, row, 1))[0]);
       if (list !== this.view.list || this.chosenAt > since) return false;

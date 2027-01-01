@@ -5,7 +5,7 @@ import type { Settings } from "../../lib/rust/Settings";
 import { Choices } from "../../lib/settings";
 import { en } from "../../locales/en";
 import { BY_NAME, fakeRust, many } from "./fakeRust";
-import { shortcut } from "./keys";
+import { enterDoes, shortcut } from "./keys";
 import { HEADING, layout, MOST_ROWS } from "./layout";
 import { BEST_FIRST, List, type Press } from "./list";
 import { Pane } from "./pane";
@@ -601,6 +601,11 @@ test("keys that work everywhere", () => {
   // With both it is AltGr on a Danish keyboard, which only types a character
   for (const name of ["l", "2", "t"]) expect(key(name, { ...ctrl, ...alt })).toBeUndefined();
   for (const name of ["ArrowLeft", "t", "1", "Tab"]) expect(key(name)).toBeUndefined();
+
+  const enter = [{}, { ctrlKey: true }, { shiftKey: true }].map((held) =>
+    enterDoes(press("Enter", held)),
+  );
+  expect(enter).toEqual(["open", "open_in_tab", "open_beside"]);
 });
 
 test("paths are taken apart at the right places", () => {

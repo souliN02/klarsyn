@@ -27,8 +27,8 @@ jobs:
           key: rust-${{ hashFiles('Cargo.lock') }}
       - run: npm ci
       - run: npm run check
-      # This one needs administrator rights, which this machine has. The app is compiled by now
-      - run: cargo test -p klarsyn -- --ignored --nocapture another_drive
+      # These need administrator rights, which this machine has. All tests are compiled by now
+      - run: cargo test --workspace -- --ignored --nocapture another_drive
 
   # Beside the other job, so a pull request waits for the longest of the two and not for both.
   # This machine runs as administrator, so it can make virtual drives, read a file table and fill a

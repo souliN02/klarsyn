@@ -142,7 +142,7 @@ export class Actions extends Store<ActionsView> {
 
   stop = async (job: number) => {
     const going = this.#going.get(job);
-    if (!going || going.isStopped) return;
+    if (!going) return;
     going.isStopped = true;
     this.#tell();
     await this.#say(going, () => this.#api.stopJob(job));

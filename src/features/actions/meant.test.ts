@@ -85,6 +85,8 @@ test("Ctrl+A and Delete never mean the results of a search that was typed after 
   await deleting;
   expect(disk[B]).toContain("tax 1");
   expect(disk[B]).toContain("tax 2");
+  // Not even for a list that isn't there any more
+  expect(api.startAction).not.toHaveBeenCalled();
 });
 
 test("Ctrl+A doesn't select the results of a search that was typed after it", async () => {

@@ -201,8 +201,9 @@ export const da: Text = {
     still_going:
       "Den sidste handling er stadig i gang. Vent, til den er færdig, eller stop den nederst til højre.",
     busy: "Klarsyn er ikke færdig med den endnu. Vent, til den sidste handling er færdig, og prøv igen.",
-    changed: "Den blev ændret imens, så den fik lov at blive. Se på den, og prøv igen.",
-    only_copied: "Den blev kopieret, men originalen er der også stadig.",
+    changed:
+      "Den er blevet ændret i mellemtiden, så Klarsyn lod den være. Se på den, og prøv igen.",
+    only_copied: "Den er kopieret, men originalen ligger der også stadig.",
     not_on_disk:
       "Det kopierede er ikke en fil på et drev. Ligger det i en zip-fil, så pak den ud først.",
     bad_name:
