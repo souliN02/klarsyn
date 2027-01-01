@@ -7,7 +7,11 @@ export type Entry = {
 /**
  * Goes up for every new row, and is never used again.
  */
-id: number, is_hidden: boolean, path: string, 
+id: number, is_hidden: boolean, 
+/**
+ * It isn't there yet, or it was cut and waits to be pasted.
+ */
+is_pending: boolean, path: string, 
 /**
  * The name on the screen. For some of Windows' own folders that isn't the end of the path.
  */

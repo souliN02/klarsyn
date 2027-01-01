@@ -1,16 +1,28 @@
 import type * as api from "../../lib/api";
 import { Pages } from "../../lib/pages";
+import { isSame, nameOf, parentOf } from "../../lib/paths";
 import type { Arrangement } from "../../lib/rust/Arrangement";
 import type { Entry } from "../../lib/rust/Entry";
 import type { Found } from "../../lib/rust/Found";
 import type { NotOpened } from "../../lib/rust/NotOpened";
 import type { Opened } from "../../lib/rust/Opened";
 import type { Overview } from "../../lib/rust/Overview";
+import type { Rows } from "../../lib/rust/Rows";
 import type { Sorting } from "../../lib/rust/Sorting";
 import { Store } from "../../lib/store";
 import { rowAfter } from "./keys";
 import { layout } from "./layout";
-import { everything, NOTHING, only, type Selection, sizeOf, toggle, without } from "./selection";
+import {
+  everything,
+  isSelected,
+  NOTHING,
+  only,
+  rowsOf,
+  type Selection,
+  sizeOf,
+  toggle,
+  without,
+} from "./selection";
 
 /** More rows than fit on a screen, for the first moment of a list. */
 const SCREEN = 60;
@@ -18,6 +30,10 @@ const SCREEN = 60;
 const TYPING = 1000;
 /** Whoever goes on typing doesn't need the rest of the results. */
 const PAUSE = 250;
+/** How long to wait before every look for a new file. Search results know it a moment later. */
+const TRIES = [0, 100, 200, 400];
+/** At most so many new files come with one action. */
+const MOST_NEW = 1000;
 
 export const BEST_FIRST: Sorting = { by: "best", descending: false };
 
@@ -30,11 +46,22 @@ type Api = Pick<
   | "arrangeList"
   | "idsBetween"
   | "rowStartingWith"
+  | "findRows"
+  | "chosenRows"
   | "closeList"
 >;
 
 /** A folder or, when there is a query, what is found in it or everywhere. */
 export type Source = { folder: string; query: string; everywhere: boolean };
+
+/** A file whose name is being changed in its row. */
+export type Naming = {
+  id: number;
+  path: string;
+  typed: string;
+  /** `saving` shows the new name already, and `refused` is the field again because that failed. */
+  state: "typing" | "saving" | "refused";
+};
 
 export type ListView = {
   source: Source;
@@ -50,6 +77,7 @@ export type ListView = {
   /** The row that the keys go on from. */
   cursor: number;
   selection: Selection;
+  naming: Naming | null;
   /** Where the list must scroll to. Always a new one, so the same place can be asked for twice. */
   scroll: { top: number };
   /** The row that was reached last, and must be on the screen. */
@@ -72,6 +100,7 @@ const EMPTY: ListView = {
   problem: null,
   cursor: 0,
   selection: NOTHING,
+  naming: null,
   scroll: { top: 0 },
   reveal: { row: 0 },
 };
@@ -87,6 +116,8 @@ export class List extends Store<ListView> {
   top = 0;
   /** How many rows a page has. The list on the screen keeps this up to date too. */
   page = 10;
+  /** When somebody has selected something last, as `performance.now()` says it. */
+  chosenAt = 0;
 
   readonly #api: Api;
   readonly #pages: Pages<Entry>;
@@ -97,6 +128,8 @@ export class List extends Store<ListView> {
   #reached: Entry | undefined;
   /** Somebody went to a row. Until then the first result is selected, for whoever presses Enter. */
   #hasChosen = false;
+  /** Done when the last click or key has selected what it leads to. */
+  #selecting: Promise<void> = Promise.resolve();
   /** The other end of what a click with Shift selects. */
   #start: number | undefined;
   #letters = "";
@@ -175,6 +208,7 @@ export class List extends Store<ListView> {
       this.#reached = reached;
       this.#start = reached?.id;
       this.#hasChosen = opened.place !== null;
+      this.chosenAt = this.#hasChosen ? performance.now() : 0;
       const cursor = place ?? 0;
       const selection = reached ? only([reached.id]) : NOTHING;
       this.show({ ...start, ...this.#shape(overview), list, cursor, selection, scroll });
@@ -226,6 +260,12 @@ export class List extends Store<ListView> {
       this.#checking = null;
     });
     return this.#checking;
+  };
+
+  /** The same for whoever knows that something has changed. An earlier question is too old for that. */
+  checkAgain = async () => {
+    await this.#checking;
+    await this.check();
   };
 
   /** The same for the list on the screen, but not in the way of somebody who is typing. */
@@ -316,12 +356,14 @@ export class List extends Store<ListView> {
     if (scroll !== this.view.scroll) this.top = scroll.top;
     // The keys can have moved the cursor while the rows were on their way
     const wanted = this.view.cursor === cursor ? place : this.view.cursor + moved;
+    const { naming } = this.view;
     if (isAtTop) this.#reached = this.row(0);
     this.show({
       ...this.#shape(overview),
       problem: null,
       cursor: isAtTop ? 0 : Math.min(wanted, last),
       selection: without(this.view.selection, overview.gone),
+      naming: naming && !overview.gone.includes(naming.id) ? naming : null,
       scroll,
     });
     const isNothing = sizeOf(this.view.selection) === 0;
@@ -337,10 +379,21 @@ export class List extends Store<ListView> {
     this.show({ cursor: 0, selection: only([first.id]) });
   }
 
-  select = async (row: number, how: How = "only") => {
+  /** From now on the selection belongs to somebody, and nothing else may be selected by itself. */
+  #choose() {
+    this.#hasChosen = true;
+    this.chosenAt = performance.now();
+  }
+
+  select = (row: number, how: How = "only") => {
+    this.#selecting = this.#select(row, how);
+    return this.#selecting;
+  };
+
+  async #select(row: number, how: How) {
     const { list, rows } = this.view;
     if (row < 0 || row >= rows) return;
-    this.#hasChosen = true;
+    this.#choose();
     this.#reached = this.row(row);
     this.show({ cursor: row, reveal: { row } });
     if (!this.#reached || how === "range") await this.#complete();
@@ -357,18 +410,111 @@ export class List extends Store<ListView> {
       this.#start = id;
     }
     if (list === this.view.list && row === this.view.cursor) this.show({ selection });
-  };
+  }
 
-  selectAll = async () => {
-    this.#hasChosen = true;
-    await this.#complete();
-    this.show({ selection: everything(this.#newest, this.view.rows) });
+  selectAll = () => {
+    this.#choose();
+    const { list } = this.view;
+    const select = async () => {
+      await this.#complete();
+      if (list !== this.view.list) return; // somebody has typed something else meanwhile
+      this.show({ selection: everything(this.#newest, this.view.rows) });
+    };
+    this.#selecting = select();
+    return this.#selecting;
   };
 
   selectNothing = () => {
-    this.#hasChosen = true;
+    this.#choose();
     this.show({ selection: NOTHING });
   };
+
+  /** A right-click on a row. The selection stays when this row is a part of it. */
+  point = (row: number) => {
+    const entry = this.row(row);
+    if (!entry || !isSelected(this.view.selection, entry.id)) {
+      this.select(row);
+      return;
+    }
+    this.#choose();
+    this.#reached = entry;
+    this.show({ cursor: row });
+  };
+
+  /** Somebody is going to do something with what is selected now, so new files don't change that. */
+  keepSelection = () => this.#choose();
+
+  /**
+   * The selected rows, for whatever is done with them, or nothing. Whoever presses Ctrl+A and
+   * Delete fast means all of them. Afterwards no other result may be selected by itself, or the
+   * same key again would mean a file that nobody has chosen.
+   */
+  chosen = async (): Promise<Rows | null> => {
+    const { list } = this.view;
+    await this.#selecting;
+    // Whoever has typed something else meanwhile didn't mean any of the new results
+    if (list !== this.view.list) return null;
+    this.#hasChosen = true;
+    const { selection } = this.view;
+    return sizeOf(selection) > 0 ? rowsOf(list, selection) : null;
+  };
+
+  /**
+   * Selects files that have just come, with the cursor on the first. Not when somebody has selected
+   * something after `since`. Says whether they are selected.
+   */
+  selectNew = async (paths: string[], since: number) => {
+    const { list, source } = this.view;
+    const isHere = (path: string) =>
+      isSearch(source) || isSame(parentOf(path) ?? "", source.folder);
+    const wanted = paths.filter(isHere);
+    if (wanted.length === 0) return false;
+    for (const wait of TRIES) {
+      if (wait > 0) {
+        await new Promise((done) => setTimeout(done, wait));
+        await this.check();
+      }
+      const found = await this.#find(list, wanted);
+      const row = found[0]?.[1] ?? 0; // from top to bottom
+      const entry =
+        found.length > 0 && (this.row(row) ?? (await this.#api.listRows(list, row, 1))[0]);
+      if (list !== this.view.list || this.chosenAt > since) return false;
+      if (!entry) continue;
+      this.#hasChosen = true;
+      this.#reached = entry;
+      this.#start = entry.id;
+      this.show({ cursor: row, selection: only(found.map(([id]) => id)), reveal: { row } });
+      return true;
+    }
+    return false;
+  };
+
+  async #find(list: number, paths: string[]) {
+    const found = await this.#api.findRows(list, paths.map(nameOf));
+    if (!isSearch(this.view.source) || found.length === 0) return found;
+    // Results in other folders can have the same name
+    const rows = { list, ids: found.map(([id]) => id), all: null };
+    const entries = await this.#api.chosenRows(rows, MOST_NEW);
+    const right = new Set(entries.filter(({ path }) => paths.includes(path)).map(({ id }) => id));
+    return found.filter(([id]) => right.has(id));
+  }
+
+  /** The name of the file with the cursor becomes a field. */
+  startNaming = () => {
+    const entry = this.current();
+    if (!entry || this.view.naming?.id === entry.id) return;
+    const { id, path } = entry;
+    // Windows shows another name for some of its folders, but this is the one that changes
+    const naming: Naming = { id, path, typed: nameOf(path), state: "typing" };
+    this.show({ naming, reveal: { row: this.view.cursor } });
+  };
+
+  changeNaming = (change: Partial<Naming>) => {
+    const { naming } = this.view;
+    if (naming) this.show({ naming: { ...naming, ...change } });
+  };
+
+  stopNaming = () => this.show({ naming: null });
 
   /** Does what a key means in a list, and says whether it means anything. */
   press = ({ key, ctrlKey, shiftKey, altKey, timeStamp }: Press) => {
@@ -384,7 +530,7 @@ export class List extends Store<ListView> {
     } else if (key === " " && timeStamp - this.#typedAt > TYPING) {
       this.select(cursor, ctrlKey ? "toggle" : "only");
     } else if (isTyped) {
-      this.#type(key, timeStamp);
+      this.#selecting = this.#type(key, timeStamp);
     } else if (ctrlKey && key.toLowerCase() === "a") {
       this.selectAll();
     } else if (key === "Escape") {

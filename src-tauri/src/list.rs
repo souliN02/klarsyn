@@ -9,11 +9,12 @@ use std::{
     path::Path,
 };
 
-use klarsyn_core::fold_name;
+use klarsyn_core::{fold_name, is_in_system_folder};
 use klarsyn_winfs::{Listed, sort_key};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::commands::Item;
+use crate::{actions::Rows, commands::Item, lists::Chosen};
 
 const HIDDEN: u32 = 0x2; // FILE_ATTRIBUTE_HIDDEN
 const SYSTEM: u32 = 0x4; // FILE_ATTRIBUTE_SYSTEM
@@ -57,6 +58,8 @@ pub struct Entry {
     /// Goes up for every new row, and is never used again.
     pub id: u32,
     pub is_hidden: bool,
+    /// It isn't there yet, or it was cut and waits to be pasted.
+    pub is_pending: bool,
     #[serde(flatten)]
     pub item: Item,
 }
@@ -70,6 +73,10 @@ pub struct Named {
     pub shown: Option<String>,
     /// A result that comes after all others, whatever the list is sorted by.
     pub in_system_folder: bool,
+    /// Somebody is taking it away, so it has no row any more.
+    pub is_going: bool,
+    /// It isn't there yet, or it was cut and waits to be pasted.
+    pub is_pending: bool,
 }
 
 impl Named {
@@ -115,7 +122,7 @@ impl File {
     }
 
     fn is_shown(&self, hidden_files: bool) -> bool {
-        !self.has(HIDDEN) || hidden_files && !self.has(SYSTEM)
+        !self.named.is_going && (!self.has(HIDDEN) || hidden_files && !self.has(SYSTEM))
     }
 }
 
@@ -143,7 +150,13 @@ impl List {
 
     /// How many files have no row, because they are hidden.
     pub fn left_out(&self) -> usize {
-        self.files.len() - self.rows.len()
+        self.files.len() - self.rows.len() - self.going().count()
+    }
+
+    /// The files that somebody is taking away.
+    pub fn going(&self) -> impl Iterator<Item = &Named> {
+        let files = self.files.iter().map(|file| &file.named);
+        files.filter(|named| named.is_going)
     }
 
     /// The highest id so far. Whatever comes later gets a higher one.
@@ -189,6 +202,23 @@ impl List {
         }
         let gone = known.into_values();
         let mut gone: Vec<u32> = gone.filter_map(|(_, file)| file.id).collect();
+        self.make_rows(&mut gone);
+        Some(gone)
+    }
+
+    /// Marks the files again that are here already. Gives back the same as `update`.
+    pub fn mark(&mut self, mark: impl Fn(&mut Named) + Sync) -> Option<Vec<u32>> {
+        // Whether a deleted file is there again is a question for the disk, so many at a time
+        let files = self.files.par_iter_mut().map(|File { named, .. }| {
+            let before = (named.is_going, named.is_pending);
+            mark(named);
+            before != (named.is_going, named.is_pending)
+        });
+        let is_different = files.reduce(|| false, |one, other| one | other);
+        if !is_different {
+            return None;
+        }
+        let mut gone = Vec::new();
         self.make_rows(&mut gone);
         Some(gone)
     }
@@ -243,25 +273,40 @@ impl List {
 
     /// Up to `count` rows, from this place on.
     pub fn rows(&self, folder: &Path, start: usize, count: usize) -> Vec<Entry> {
-        let rows = self.rows.iter().skip(start).take(count);
-        rows.map(|position| self.entry(folder, *position)).collect()
+        let files = self.shown().skip(start).take(count);
+        files.map(|file| entry(folder, file)).collect()
     }
 
-    fn entry(&self, folder: &Path, position: u32) -> Entry {
-        let file = &self.files[position as usize];
-        let listed = &file.named.listed;
-        Entry {
-            id: file.id.unwrap_or_default(),
-            is_hidden: file.has(HIDDEN),
-            item: Item {
-                path: folder.join(&listed.name).display().to_string(),
-                name: file.named.name().to_owned(),
-                marks: Vec::new(),
-                is_folder: listed.is_folder(),
-                size: listed.size,
-                modified: seconds(listed.modified),
-            },
-        }
+    /// The files behind these rows, from top to bottom.
+    pub fn chosen(&self, folder: &Path, rows: &Rows) -> Vec<Chosen> {
+        let chosen = self.selected(rows).map(|file| {
+            let Listed { name, .. } = &file.named.listed;
+            Chosen {
+                path: folder.join(name),
+                // Not by its place in the list, because an exact match is always at the top. In a
+                // folder the names have no path, and whoever has opened that knows where they are
+                in_system_folder: is_in_system_folder(name, file.named.listed.is_folder()),
+            }
+        });
+        chosen.collect()
+    }
+
+    /// The first of these rows, and at most this many.
+    pub fn chosen_rows(&self, folder: &Path, rows: &Rows, most: usize) -> Vec<Entry> {
+        let files = self.selected(rows).take(most);
+        files.map(|file| entry(folder, file)).collect()
+    }
+
+    fn selected(&self, rows: &Rows) -> impl Iterator<Item = &File> {
+        let set = |ids: &[u32]| ids.iter().copied().collect::<HashSet<u32>>();
+        let ids = set(&rows.ids);
+        let (until, except) = match &rows.all {
+            Some(all) => (all.until, set(&all.except)),
+            None => (0, HashSet::new()), // no file has the id 0
+        };
+        let is_selected = move |id| ids.contains(&id) || id <= until && !except.contains(&id);
+        let files = self.shown();
+        files.filter(move |file| file.id.is_some_and(&is_selected))
     }
 
     /// In which row each of these is now, or nothing for the ones that are gone.
@@ -276,6 +321,19 @@ impl List {
     pub fn place_of(&self, name: &str) -> Option<usize> {
         let is_wanted = |position: &u32| self.files[*position as usize].named.listed.name == name;
         self.rows.iter().position(is_wanted)
+    }
+
+    /// The ids and the rows of all files with these real names, from top to bottom. Results in
+    /// different folders can have the same one.
+    pub fn find(&self, names: &[String]) -> Vec<(u32, usize)> {
+        let names: HashSet<&str> = names.iter().map(String::as_str).collect();
+        let is_wanted = |file: &File| {
+            let name = file.named.listed.name.rsplit('\\').next(); // a result has its whole path
+            name.is_some_and(|name| names.contains(name))
+        };
+        let rows = self.shown().zip(0..).filter(|(file, _)| is_wanted(file));
+        rows.filter_map(|(file, place)| Some((file.id?, place)))
+            .collect()
     }
 
     /// The ids from one row to another, whichever of the two comes first.
@@ -301,8 +359,30 @@ impl List {
     }
 
     fn ids(&self) -> impl Iterator<Item = u32> {
+        self.shown().filter_map(|file| file.id)
+    }
+
+    /// The files that have a row, from top to bottom.
+    fn shown(&self) -> impl Iterator<Item = &File> {
         let rows = self.rows.iter();
-        rows.filter_map(|position| self.files[*position as usize].id)
+        rows.map(|position| &self.files[*position as usize])
+    }
+}
+
+fn entry(folder: &Path, file: &File) -> Entry {
+    let listed = &file.named.listed;
+    Entry {
+        id: file.id.unwrap_or_default(),
+        is_hidden: file.has(HIDDEN),
+        is_pending: file.named.is_pending,
+        item: Item {
+            path: folder.join(&listed.name).display().to_string(),
+            name: file.named.name().to_owned(),
+            marks: Vec::new(),
+            is_folder: listed.is_folder(),
+            size: listed.size,
+            modified: seconds(listed.modified),
+        },
     }
 }
 
@@ -327,6 +407,7 @@ pub fn windows_date(seconds: u32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::actions::AllBut;
 
     fn file(name: &str, size: u64, modified: u64) -> Named {
         Named {
@@ -339,6 +420,8 @@ mod tests {
             },
             shown: None,
             in_system_folder: false,
+            is_going: false,
+            is_pending: false,
         }
     }
 
@@ -490,6 +573,42 @@ mod tests {
         assert_eq!(list.ids_between(2, 4), [4, 3, 2]);
         assert_eq!(list.ids_between(5, 5), [5]);
         assert!(list.ids_between(1, 99).is_empty());
+    }
+
+    #[test]
+    fn rows_are_found_by_the_names_of_their_files() {
+        let files = ["c", "a", "b", ".git"].map(|name| file(name, 0, 0));
+        let mut list = list(sorted(Column::Name, false), files.to_vec());
+        let names = ["c", "missing", "a", "B"].map(str::to_owned);
+        assert_eq!(list.find(&names), [(2, 1), (1, 3)]);
+        list.mark(|file| file.is_going = file.name() == "a");
+        assert_eq!(list.find(&names), [(1, 2)]);
+        assert_eq!((list.left_out(), list.mark(|_| ())), (0, None));
+    }
+
+    /// The way the window selects all files, and then takes every second one out again.
+    #[test]
+    fn a_hundred_thousand_rows_can_be_chosen() {
+        let files = (0..100_000).map(|number| file(&format!("{number}"), 0, 0));
+        let list = list(sorted(Column::Name, true), files.collect());
+        let chosen = |ids: &[u32], all: Option<(u32, Vec<u32>)>| {
+            let ids = ids.to_vec();
+            let all = all.map(|(until, except)| AllBut { until, except });
+            let rows = Rows { list: 1, ids, all };
+            let chosen = list.chosen(Path::new(r"C:\a"), &rows).into_iter();
+            let paths: Vec<String> = chosen.map(|file| file.path.display().to_string()).collect();
+            let first = list.chosen_rows(Path::new(r"C:\a"), &rows, 2).into_iter();
+            let first: Vec<String> = first.map(|row| row.item.path).collect();
+            assert_eq!(first, paths[..first.len()]);
+            (paths, first.len())
+        };
+        let (even, _) = chosen(&[], Some((100_000, (1..=100_000).step_by(2).collect())));
+        assert_eq!(even.len(), 50_000);
+        assert_eq!([&*even[0], &*even[1]], [r"C:\a\99999", r"C:\a\99997"]);
+        // A file that came after Ctrl+A is only selected when somebody clicked on it
+        let (some, _) = chosen(&[3, 5, 100_001], Some((2, vec![1])));
+        assert_eq!(some, [r"C:\a\4", r"C:\a\2", r"C:\a\1"]);
+        assert_eq!(chosen(&[], None), (vec![], 0));
     }
 
     #[test]

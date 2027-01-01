@@ -121,3 +121,23 @@ A new file in this folder was on the screen after 142 to 315 ms. In a folder wit
 The list is see-through, and the browser scrolls such a box on the same thread that draws the page. `will-change: scroll-position` moves it to the graphics card. No row was ever empty, and a jump to the middle of the list took 9 ms.
 
 After phase 4, with two panes beside each other and a screen with 144 pictures per second: the same folder on the left, and 69,082 results on the right. No frame was late in any of the six, the longest took 17 ms, and no row was empty. A jump to the middle of the results took 13 ms.
+
+## Right-click menu
+
+1 January 2027, the finished app, a folder with 100,000 files, from the click until the menu is painted. Twenty clicks, each on another row. The target is 50 ms.
+
+| Where | Middle | Fastest and slowest |
+|---|---|---|
+| On a file | 12 ms | 4 and 17 ms |
+| On empty space | 10 ms | 3 and 16 ms |
+
+## File actions
+
+1 January 2027, the finished app, files of 1 KB on the internal drive, from the key press. Windows' own engine does the deleting, and `CopyFileExW` the copying, one file after the other. Phase 8 is about doing this faster, so the numbers for the whole job are there to compare with.
+
+| What | The rows change | The whole job |
+|---|---|---|
+| Copying 10,000 files to the other pane | After 135 ms | 6.8 s |
+| Putting 3,000 files in the Recycle Bin | After 122 ms | 10.1 s |
+
+The first version asked Windows three times about each of the 10,000 files before it showed anything, and that took 733 ms. Now it reads their folder once.

@@ -1,6 +1,7 @@
 import { MagnifyingGlassIcon, QuestionIcon, XIcon } from "@phosphor-icons/react";
 import { type KeyboardEvent, type Ref, useImperativeHandle, useRef } from "react";
 import { useLanguage } from "../../lib/language";
+import { areFiles } from "../browse/keys";
 import { Help } from "./Help";
 
 /** The service refuses anything longer. */
@@ -18,12 +19,17 @@ type SearchFieldProps = {
   onEverywhere: ((everywhere: boolean) => void) | undefined;
   onType: (typed: string, time: number) => void;
   onKeyDown: (event: KeyboardEvent) => void;
+  /** Somebody pastes files, which can't be searched for. */
+  onPasteFiles: () => void;
 };
 
 export function SearchField(props: SearchFieldProps) {
   const { focus, typed, list, selectedRow, everywhere, onEverywhere, onType, onKeyDown } = props;
+  const { onPasteFiles } = props;
   const { text } = useLanguage();
   const field = useRef<HTMLInputElement>(null);
+  /** The last key is held down, which would paste the same files again and again. */
+  const isHeld = useRef(false);
   useImperativeHandle(focus, () => () => field.current?.select());
 
   return (
@@ -45,7 +51,15 @@ export function SearchField(props: SearchFieldProps) {
         autoComplete="off"
         spellCheck={false}
         onChange={(event) => onType(event.target.value, event.nativeEvent.timeStamp)}
-        onKeyDown={onKeyDown}
+        onKeyDown={(event) => {
+          isHeld.current = event.repeat;
+          onKeyDown(event);
+        }}
+        onPaste={(event) => {
+          if (!areFiles(event.clipboardData.types)) return;
+          event.preventDefault();
+          if (!isHeld.current) onPasteFiles();
+        }}
         className="h-full min-w-0 flex-1 truncate bg-transparent px-2.5 outline-none select-text placeholder:text-ink"
       />
       {typed ? (

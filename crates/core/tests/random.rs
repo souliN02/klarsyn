@@ -6,7 +6,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use klarsyn_core::{Details, Index, Query, ROOT, ascii_spellings, fold_name, search};
+use klarsyn_core::{
+    Details, Index, Query, ROOT, ascii_spellings, fold_name, is_in_system_folder, search,
+};
 use proptest::{collection::vec, prelude::*, sample::select};
 
 const FOLDER: u32 = 0x10;
@@ -410,6 +412,11 @@ proptest! {
             prop_assert_eq!(last, results.in_system_folders);
             let (first, last) = results.rows.split_at(results.rows.len() - last);
             prop_assert!(last.iter().all(|row| system.contains(&(&row.path, row.id))));
+            // Whoever only has the path comes to the same answer
+            for row in &results.rows {
+                let is_system = is_in_system_folder(&row.path, row.is_folder);
+                prop_assert_eq!(is_system, system.contains(&(&row.path, row.id)), "{}", row.path);
+            }
             // Only names that are exactly what was typed may be in front from a system folder
             let typed = fold_name(typed).replace('"', "");
             for row in first.iter().filter(|row| system.contains(&(&row.path, row.id))) {

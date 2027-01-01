@@ -17,7 +17,10 @@ export type Step = Source & {
   top: number | null;
 };
 
-/** What went wrong. A function, so it follows the language. */
+/**
+ * What went wrong. A function, so it follows the language. The first line is always there, and the
+ * others come after a click.
+ */
 export type Notice = (text: Text) => string;
 
 type PaneView = {
@@ -116,20 +119,21 @@ export class Pane extends Store<PaneView> {
   /** Opens a folder here, and a file with its own program. */
   openItem = async ({ path, name, is_folder }: Pick<Item, "path" | "name" | "is_folder">) => {
     if (is_folder) return this.open(path);
-    this.tell(null);
     try {
       // For a shortcut to a folder, that folder comes back
       const behind = await this.#api.open(path);
       if (behind) await this.open(behind);
     } catch (reason) {
-      const why = reason as NotOpened;
-      this.tell((text) => {
-        if (why === "gone") return text.gone(name);
-        if (why === "too_long") return text.tooLong(name);
-        return text.refused(name, typeof why === "object" ? why.refused : "");
-      });
+      this.notOpened(name, reason as NotOpened);
     }
   };
+
+  notOpened = (name: string, why: NotOpened) =>
+    this.tell((text) => {
+      if (why === "gone") return text.gone(name);
+      if (why === "too_long") return text.tooLong(name);
+      return text.refused(name, typeof why === "object" ? why.refused : "");
+    });
 
   /** Goes to the folder that this file or folder is in. */
   showInFolder = (path: string) => this.open(parentOf(path) ?? path, nameOf(path));
@@ -200,9 +204,12 @@ export class Pane extends Store<PaneView> {
   };
 
   /** Whoever types fast presses Enter before the rows are there, and must not get an older one. */
-  chosen = async () => {
+  chosen = async () => (await this.settled()).current();
+
+  /** The list with the answer to everything that was typed so far. */
+  settled = async () => {
     await this.#searched;
-    return this.list.current();
+    return this.list;
   };
 
   #search() {

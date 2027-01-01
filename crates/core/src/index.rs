@@ -29,6 +29,22 @@ const SYSTEM_FOLDERS_AT_THE_TOP: [&str; 5] = [
 ];
 const SYSTEM_FOLDERS: [&str; 4] = ["appdata", "node_modules", ".git", "target"];
 
+/// Whether Windows or some program keeps its own files there. This is for a full path, so a name on
+/// its own never is. Of a file only the folders count, and not its own name.
+pub fn is_in_system_folder(path: &str, is_folder: bool) -> bool {
+    let folder = match path.rsplit_once('\\') {
+        Some((above, _)) if !is_folder => above,
+        _ => path,
+    };
+    let folded = fold_name(folder);
+    let mut folders = folded.split('\\').skip(1).enumerate();
+    folders.any(|(depth, name)| is_system_folder(name, depth == 0))
+}
+
+fn is_system_folder(name: &str, at_the_top: bool) -> bool {
+    SYSTEM_FOLDERS.contains(&name) || at_the_top && SYSTEM_FOLDERS_AT_THE_TOP.contains(&name)
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("This drive has more names than the index can hold")]
 pub struct Full;
@@ -373,11 +389,8 @@ impl Index {
     /// `$Extend` folder, where Windows keeps some deleted files, so those are never shown.
     pub(crate) fn in_system_folder(&self, entry: usize) -> Option<bool> {
         self.inherited(&self.system, entry, |entry| {
-            let name = self.folded(entry);
             let at_the_top = self.parent[entry] == ROOT;
-            self.is_folder(entry)
-                && (SYSTEM_FOLDERS.contains(&name)
-                    || at_the_top && SYSTEM_FOLDERS_AT_THE_TOP.contains(&name))
+            self.is_folder(entry) && is_system_folder(self.folded(entry), at_the_top)
         })
     }
 

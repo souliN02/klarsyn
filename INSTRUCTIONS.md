@@ -86,7 +86,6 @@ Why it is split like this:
 | Text search | `rusqlite` 0.44 with `bundled`, `zstd` 0.14, `pdf-extract` 0.12, `zip` 9, `quick-xml` 0.43, `calamine` 0.41, `encoding_rs` 0.8 |
 | Watching the folders of the text search (phase 6) | `notify` 9 |
 | Errors and logs | `thiserror` 2, `tracing` 0.1 with `tracing-appender` 0.2 and `tracing-subscriber` 0.3 |
-| Dragging files out of the window | `tauri-plugin-drag` 2.2 (npm: `@crabnebula/tauri-plugin-drag`) |
 | Rust types to TypeScript | `ts-rs` 12 |
 | Window | React 19, TypeScript, Vite 8, Tailwind 4, `@tanstack/react-virtual` 3. What must outlive a component is in a small `Store` of our own (`src/lib/store.ts`) |
 | Icons and font | `@phosphor-icons/react` 2, `@fontsource-variable/inter` 6 |
@@ -102,11 +101,11 @@ Another library needs a reason in the pull request.
 klarsyn/
   Cargo.toml          workspace (crates/* and src-tauri), and the release profile
   crates/
-    core/             matching, ranking, query parsing, selection, undo list. No Windows calls, no Tauri
+    core/             matching, ranking, query parsing, names for files. No Windows calls, no Tauri
     protocol/         the messages between app and service
-    winfs/            everything that calls Windows: folder lists, file actions, drives, icons, shell
+    winfs/            everything that calls Windows: folder lists, file actions, clipboard, dragging, drives, icons, shell
     service/          klarsyn-service.exe
-  src-tauri/          the app: commands, windows, pipe client, text index, text worker
+  src-tauri/          the app: commands, windows, pipe client, jobs and undo, text index, text worker
     tauri.conf.json, tauri.release.conf.json
     windows/hooks.nsh installer steps for the service
   src/                React: components/, features/, lib/api.ts, locales/en.ts, locales/da.ts
@@ -592,6 +591,8 @@ React only ever gets the rows on screen. As JSON, 100,000 rows are 10 MB and 60 
 | `arrange_list(list, arrangement, ids)` | the same, after sorting or after hidden files were shown or hidden |
 | `ids_between(list, from, to)` | ids for a Shift+click |
 | `row_starting_with(list, letters, start)` | the next row whose name starts with these letters |
+| `find_rows(list, names)` | the id and the row of every file with one of these names, to select new files |
+| `chosen_rows(rows, most)` | the selected rows, also those that were scrolled away |
 | `close_list(list)` | nothing |
 
 - A list only changes while the window asks for it, so there are no events that can come at the wrong time.
@@ -615,7 +616,7 @@ React only ever gets the rows on screen. As JSON, 100,000 rows are 10 MB and 60 
 - **Tabs come back after a restart.** One with a search comes back as its folder, so no file holds what somebody searched for. Only the tab on the screen is opened, the others when somebody goes to them. A folder that is gone by then says so.
 - **Two panes** are equally wide. The second one is the same folder at first. With Ctrl+1 it is only hidden, and Ctrl+2 brings it back as it was.
 - The active pane has a coloured edge. Everything typed or pressed goes to it, and only that one says how complete the index is.
-- Search results open in the active pane as an ordinary list, so they can be sorted, selected and, from phase 5 on, dragged into the other pane. Dragging files over a tab opens it after 600 ms.
+- Search results open in the active pane as an ordinary list, so they can be sorted, selected and dragged into the other pane. Files that are held over a tab open it after 600 ms.
 - Below 900 px width only the active pane shows, with a button to switch. In a pane under 400 px the size of files is left out, and under 330 px the date too. The header of a narrow pane has only the last two folders of the path, and a long path under a result loses its beginning.
 
 ### Keys
@@ -637,7 +638,11 @@ None of these use Ctrl+Alt, because that is AltGr on a Danish keyboard and Ctrl+
 | F2, Delete, Shift+Delete, Ctrl+Z | Rename, Recycle Bin, delete permanently, undo |
 | Ctrl+C, Ctrl+X, Ctrl+V, Ctrl+A | As everywhere else |
 | Ctrl+Shift+C, Ctrl+Shift+N, Alt+Enter | Copy path, new folder, properties |
+| The menu key, Shift+F10 | The right-click menu |
 | Letters | Jump to the first name that starts with them. The same letter again goes on to the next one |
+
+- In a text field, Delete, Shift+Delete and Ctrl+Z, C, X and V only work on the text, so none of them can do anything to a file. Files on the clipboard are the exception: pasting them in the search field puts them in the folder, because that field has the cursor when the window opens.
+- A key that is held down does a file action only once.
 
 ---
 
@@ -645,34 +650,99 @@ None of these use Ctrl+Alt, because that is AltGr on a Danish keyboard and Ctrl+
 
 ### Safety rules
 
-1. **Development builds can't touch real files.** Every file action first calls one check in `winfs`, which refuses anything outside `%TEMP%\klarsyn-sandbox`. The only build without that limit is the one from `npm run release`, which turns on the cargo feature `real-files`. Klarsyn's own settings and databases (section 15) are not file actions, but development builds keep them in the sandbox too, so they don't change those of the installed app.
-2. Delete means the Recycle Bin. If Windows can't put the files there, because they are too big or on a USB stick, ask before going on (`FOFX_RECYCLEONDELETE`, `FOF_WANTNUKEWARNING`).
-3. Shift+Delete asks first, with the number of files, their size and the first names. Cancel is the default button.
-4. Never overwrite without asking. Offer Replace, Keep both and Skip, show size and date of both files, and offer the same answer for the rest.
-5. Never follow links when copying or deleting folders. Deleting a junction removes the link and leaves the target alone.
-6. A move to another drive deletes the original only after the whole copy has succeeded.
+1. **Development builds can't touch real files.** Every file action first calls one check in `winfs`, which refuses anything outside `%TEMP%\klarsyn-sandbox`, also when a link in the sandbox leads out of it. The only build without that limit is the one from `npm run release`, which turns on the cargo feature `real-files`. Klarsyn's own settings and databases (section 15) are not file actions, but development builds keep them in the sandbox too, so they don't change those of the installed app.
+2. Delete means the Recycle Bin. If Windows can't put the files there, because they are too big, have a path over 260 characters or are on a USB stick, ask before going on. Also ask when a folder in them can't be read, because then nobody knows how large it is. Klarsyn finds that out before it calls Windows, because Windows doesn't always say it.
+3. Shift+Delete asks first, with the number of files, their size and the first names. Cancel is the default button. Here and in rule 2, a yes only counts for what was there when the question was asked. A chosen file that was changed since then stays. So does a new file in a chosen folder, and the folder with it.
+4. Never overwrite without asking. Offer Replace, Keep both and Skip, show size and date of both files, and offer the same answer for the rest. Folders with the same name are put together, as in Explorer, and only the files that are in both are asked about. A replaced file goes to the Recycle Bin first.
+5. Never follow links when copying or deleting folders. Deleting a junction removes the link and leaves the target alone. The copy of a link is a link to the same place.
+6. A move to another drive deletes the original only after the whole copy has succeeded and every file in it was compared with its copy. Each file is compared once more right before it goes, and nobody can begin to write in it meanwhile. When something in a folder can't be copied or deleted, the original stays whole, and the window says that it was only copied. Folders that are put together go file by file, so there only the files that can't go stay behind.
 7. Everything except permanent delete can be undone with Ctrl+Z.
+8. Deleting search results asks first when some of them are in the system and app folders of section 6, also when they are at the top of the list because their name is exactly what was typed. Ctrl+A reaches the folders of programs all over the drive.
+9. Two jobs never work on the same files. What another job is still busy with is left alone, and the window says so. That goes for a folder with one such file in it too. A job that is nearly done is waited for, up to a second.
 
-### The engine for version 1
+### Who does what
 
-- `IFileOperation` on its own STA thread. It is the engine Explorer uses, so permissions, admin prompts, locked files and the Recycle Bin work as people expect.
-- `IFileOperationProgressSink` gives progress and results. `PostDeleteItem` hands over the item's new place in the Recycle Bin. Keep it, because undo needs it.
-- The window doesn't wait. Rows disappear or appear at once, marked as pending. If something fails they come back with the reason.
-- A move on the same drive is a rename, so it takes no time whatever the size.
-- A small pill shows progress. A click opens the details, with cancel.
+| Job | Who | Why |
+|---|---|---|
+| The Recycle Bin and back, moving on the same drive | `IFileOperation` on its own STA thread, the engine that Explorer uses | Files get the permissions of the folder they come to. A plain rename keeps the old ones, and Klarsyn does that with names and paths that this engine can't work with |
+| Copying, moving to another drive, deleting for good, renaming, new folders and files | Our own code, with `\\?\` paths | Every name and every length works, links stay links, and nothing can be overwritten: `CopyFileExW` and `MoveFileExW` are told to fail when the name exists |
+| What needs admin rights | Our own code is refused first. Then `IFileOperation` tries it without those rights and finds the real reason, such as an open file. What is still refused goes to an `IFileOperation` in another process, which has admin rights from the start (the COM elevation moniker, `admin.rs`) | Windows asks once for a whole action, and after a no not again. Klarsyn itself never gets those rights, and lets go of the other process when the action is done. A protected original on its way to another drive is only copied |
+
+`IFileOperation` has traps that its documentation doesn't mention. All of these were tried on Windows 11, build 26300:
+
+| Case | What it does | So |
+|---|---|---|
+| Files that are too big for the Recycle Bin, alone or together | `PreDeleteItem` says "to the Recycle Bin", and then the first one is **deleted for good** | Add up the sizes and compare them with `MaxCapacity` under `HKCU\...\Explorer\BitBucket\Volume` first. Always set `FOF_WANTNUKEWARNING` too, so Windows asks if our check ever misses something |
+| A path over 260 characters, also of a file deep in a folder | It can't go to the Recycle Bin | Look for it first, and ask |
+| The name exists already | It overwrites it, because `FOF_NOCONFIRMATION` says yes to everything | Always set `FOF_RENAMEONCOLLISION` |
+| A folder gets a name that is taken, while a file in it is open for a moment | `MoveFileExW` says "access denied" and not "exists". The engine then waits, and makes up another name | Look for the name before the engine is asked. Always use the place that it gives back, or Ctrl+Z takes somebody else's file |
+| It asks for admin rights itself, with `FOFX_SHOWELEVATIONPROMPT` | It reports every file as refused, and once more as done after a yes. Of nine files it did two after the yes, reported one of them in the name of the other, left out seven, and said that all went well | Never set that flag. Ask before the work begins, and give everything to an engine that has the rights already |
+| Copying a junction | It copies what the junction leads to. For a junction in a folder it makes an empty folder | Copy links with `CreateDirectoryExW` and `COPY_FILE_COPY_SYMLINK` |
+| `nul`, and names that end in a dot or a space | It doesn't find them | Our own code. They can't go to the Recycle Bin, so ask |
+| `page.htm` has a folder `page_files` beside it | The folder goes along without a word | `FOF_NO_CONNECTED_ELEMENTS` |
+| A file comes back from the Recycle Bin | A small `$I` file stays behind in the bin's folder, also after Windows' own Restore | Nothing. Tests remove the ones they have made |
+
+And three in the clipboard and in dragging:
+
+| Case | What happens | So |
+|---|---|---|
+| Explorer gives files with a path over 259 characters | They have short names, such as `KONOMI~1.TXT`, and a copy would be called that | Ask Windows for the long names of everything that is pasted or dropped |
+| A program gives a list of files that is broken | `DragQueryFileW` reads outside of it, and that ends the whole program | Check the list before Windows reads it |
+| Files are dropped in Explorer, and it has a question | Our window stands still until somebody has answered | Our data object says with `IDataObjectAsyncCapability` that others may take their time |
+
+### How an action runs
+
+Every action is a job on its own worker thread, so a long copy is never in the way of the next action.
+
+| Command | Gives back |
+|---|---|
+| `start_action(action)` | the job. It waits at most 0.1 seconds, so a small one is done by then |
+| `jobs()` | all jobs and how far they are. The window asks ten times a second while there are any |
+| `answer_job(job, answer, for_all)` | nothing |
+| `stop_job(job)` | nothing |
+| `put_on_clipboard(items, is_cut)`, `copy_paths(items)` | nothing |
+| `can_paste()` | whether there are files on the clipboard |
+| `start_drag(items)` | nothing, when the files were dropped somewhere or the drag was stopped |
+| `aim(folder)` | nothing, when it is known what a drop on this folder does |
+
+1. **Look.** Rust turns rows into paths. It finds names that exist already, and files that can't go to the Recycle Bin.
+2. **Ask.** All questions come before the first file is touched.
+3. **Work.** A file that can't be copied, moved or deleted is left out. The others go on, and the window says at the end what was left out and why. It shows the first one, and a click shows all of them.
+4. **Remember** what was done, for Ctrl+Z.
+
+- **Rows** disappear or appear at once. New ones are dimmed until they are there, and so are files that were cut. If something fails, the rows come back with the reason.
+- **Progress.** A small pill at the bottom right shows it when a job takes longer than half a second. A click opens the details, with a button to stop. The pill floats over rows, so it is solid and has no blur.
+- **Stopping** lets go of the file that is being copied. What was copied before stays, and Ctrl+Z takes it away.
+- **A second copy** in the same folder is called `Budget (2).xlsx`, and so is the new one after "Keep both".
+- **Closing the window** while something is being copied hides it. The program ends when the job is done. If there is a question or something has failed, the window comes back.
+- **The same key twice** is no mistake, so a second job for the same files and the same place does nothing and says nothing.
+- **Undo** goes back through what was done, the last thing first. That goes by when each action began to change something. While a newer action is still going on, Ctrl+Z only says so, or it would take back something else than somebody means. When an old name is taken by then, the file comes back as `Budget (2).xlsx`. What was done is forgotten when Klarsyn closes.
+
+| What was done | What undo does |
+|---|---|
+| Copied, or made | Puts it in the Recycle Bin |
+| Moved or renamed | Moves it back |
+| Put in the Recycle Bin | Takes it out |
+| Removed a folder that was empty after everything in it was moved | Makes it again, with the same marks, such as hidden |
 
 ### Copy and paste, drag and drop
 
 - Copy and cut put `CF_HDROP` and "Preferred DropEffect" on the clipboard, so files can be copied in Klarsyn and pasted in Explorer, and the other way round.
-- `dragDropEnabled` must stay on to receive files from other apps, and on Windows that switches off HTML drag and drop inside the page. So every drag of files, between our own panes too, is a real Windows drag started with `tauri-plugin-drag`. Drops come back as Tauri events with a position.
-- Same drive moves, another drive copies. Ctrl always copies, Shift always moves. Show which one it will be while dragging.
+- **Dragging is our own code** in `winfs`, with `SHDoDragDrop` to start and our own `IDropTarget` to receive. `tauri-plugin-drag` allows either a copy or a move, never both, and Tauri's own drop events always answer "copy" and don't say if Ctrl or Shift is held. `dragDropEnabled` must stay on, or the browser takes the drops itself. Our target takes the place of Tauri's.
+- Every drag of files, between our own panes too, is a real Windows drag.
+- Same drive moves, another drive copies. Ctrl always copies, Shift always moves. A label beside the pointer says which one it will be and where the files go. They only go where it has said they would.
+- After a drop, never tell the other program that the files were moved, or it may delete them. We move them ourselves.
+- Files can be dropped on a pane, on a folder in the list, on a tab, and on the folders and drives in the sidebar. A tab opens when the files are held over it for 600 ms.
+- Development builds only let other programs copy files from outside the sandbox, never move them.
 
 ### Right-click menu
 
 It is drawn by React from what is already in memory, and no code from other programs is loaded. That is what makes it fast.
 
-- **On files and folders:** Open, Open with (`SHOpenWithDialog`), Open in new tab, Open in other pane, Cut, Copy, Copy path, Rename, Delete, Properties (`SHObjectProperties`)
+- **On files and folders:** Open, Open with (`SHOpenWithDialog`), Open in new tab, Open in other pane, Show in folder (search results), Cut, Copy, Copy path, Rename, Delete, Properties (`SHObjectProperties`)
 - **On empty space:** New folder, New text file, Paste, Sort by, Open in Terminal, Open in VS Code if it is installed, Properties
+- Open and Enter open all selected files, at most 15.
+- Terminal and VS Code start in the folder. The path is never part of what they are told to run, because Terminal reads a `;` in it as the next command.
 
 ### The fast engine (phase 8)
 
@@ -890,7 +960,19 @@ All text lives in `locales/en.ts` and `locales/da.ts`. The Danish file has the t
 | Drive pulled out | {name} was removed. | {name} er fjernet. |
 | Same name exists | "{name}" is already in this folder. | "{name}" findes allerede i mappen. |
 | Buttons | Replace, Keep both, Skip | Erstat, Behold begge, Spring over |
-| Permanent delete | Delete {n} files permanently? They take up {size} and can't be brought back. | Slet {n} filer permanent? De fylder {size} og kan ikke gendannes. |
+| Permanent delete | Delete {n} items permanently? They take up {size} and can't be brought back. | Slet {n} elementer permanent? De fylder {size} og kan ikke gendannes. |
+| Why not to the Recycle Bin | There isn't room for that much in the Recycle Bin. | Der er ikke plads til så meget i papirkurven. |
+| | The Recycle Bin can't keep such a name, or such a long path. | Papirkurven kan ikke gemme sådan et navn eller så lang en sti. |
+| | This drive has no Recycle Bin. | Drevet har ingen papirkurv. |
+| | Windows won't show everything in it, so nobody knows if it fits in the Recycle Bin. | Windows viser ikke alt, hvad der er i den, så ingen ved, om den kan være i papirkurven. |
+| System folders in the results | {n} items are in system and app folders. Windows or some programs may stop working without them. | {n} elementer ligger i system- og programmapper. Windows eller nogle programmer kan holde op med at virke uden dem. |
+| Something was left out | "{name}" wasn't copied. Another program has it open. Close it there and try again. | "{name}" blev ikke kopieret. Et andet program har den åben. Luk den der, og prøv igen. |
+| Another job is busy with it | Klarsyn isn't done with it yet. Wait until the last action is done, and try again. | Klarsyn er ikke færdig med den endnu. Vent, til den sidste handling er færdig, og prøv igen. |
+| It was changed after the question | It was changed in the meantime, so it was left alone. Look at it and try again. | Den er blevet ændret i mellemtiden, så Klarsyn lod den være. Se på den, og prøv igen. |
+| A move ended half way | It was copied, but the original is still there too. | Den er kopieret, men originalen ligger der også stadig. |
+| Pasting what is no file | What was copied isn't a file on a drive. If it is in a zip file, unpack that first. | Det kopierede er ikke en fil på et drev. Ligger det i en zip-fil, så pak den ud først. |
+| Stopped | Stopped. What was copied is still there, and Ctrl+Z takes it away. | Stoppet. Det, der blev kopieret, ligger der stadig. Ctrl+Z fjerner det igen. |
+| While dragging | Move to {folder}, Copy to {folder} | Flyt til {folder}, Kopiér til {folder} |
 
 Bekir reads the Danish lines before release.
 
@@ -899,11 +981,11 @@ Bekir reads the Danish lines before release.
 ## 17. Tests and CI
 
 - **`core`:** the table in section 6, plus `proptest`: for random names and random queries, the index must give the same answer as checking every name one by one. Same for text search with `fold_text` and `glob_contains`.
-- **`winfs`:** real files in a temporary folder inside the sandbox. Cover paths of 300 characters, names such as `nul`, read-only files, files another program holds open, junctions that point upwards, a full disk, and cancelling halfway.
+- **`winfs`:** real files in a temporary folder inside the sandbox. Cover paths of 300 characters, names such as `nul`, read-only files, files another program holds open, junctions that point upwards, a full disk, and cancelling halfway. A full disk and a move to another drive need a virtual drive and admin rights, so only GitHub's machine tests those. Tests that use the Recycle Bin take their own files out again, and tests of the clipboard have one of their own, so nobody loses what they have copied. In the app, random actions on real files are all undone again, and nothing may be lost on the way.
 - **`service`:** the trust test from section 7 on a small virtual NTFS drive made with `diskpart`. Pipe tests as a normal user: a second pipe with the same name must fail, too long messages must be refused, and names from another profile must not come back.
 - **Text files for tests:** a `.docx` with a word cut into pieces, a PDF with words split over lines, a scanned PDF without text, one with a password, a broken one, and a very large text file.
 - **React:** Vitest for selection, keys and the search box, including answers that arrive in the wrong order.
-- **GitHub Actions** on `windows-latest` for every pull request, with two jobs side by side: `npm ci` with `npm run check`, and the virtual drive test (`cargo test -p klarsyn-service -- --ignored`). That machine runs as administrator, so the virtual drive works there. On a normal computer that test is skipped. A second workflow builds the installer and tries it, but only when the service or the installer can have changed, because it takes long.
+- **GitHub Actions** on `windows-latest` for every pull request, with two jobs side by side. One runs `npm ci`, `npm run check` and the jobs of the app between two drives. The other one runs the trust test and the tests of files on another drive and on a full one (`cargo test -p klarsyn-service -p klarsyn-winfs -- --ignored`). That machine runs as administrator, so virtual drives work there. On a normal computer those tests are skipped. The question for admin rights needs somebody who answers it, so that test is run by hand: `cargo test -p klarsyn-winfs -- --ignored --nocapture admin_rights`. A second workflow builds the installer and tries it, but only when the service or the installer can have changed, because it takes long.
 
 ---
 

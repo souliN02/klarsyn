@@ -1,5 +1,5 @@
 import { CaretDownIcon, CaretUpIcon } from "@phosphor-icons/react";
-import { useVirtualizer } from "@tanstack/react-virtual";
+import { defaultRangeExtractor, type Range, useVirtualizer } from "@tanstack/react-virtual";
 import {
   type KeyboardEvent,
   type MouseEvent,
@@ -10,40 +10,57 @@ import {
   useRef,
 } from "react";
 import { useLanguage } from "../../lib/language";
-import type { Column } from "../../lib/rust/Column";
 import type { Entry } from "../../lib/rust/Entry";
 import type { Sorting } from "../../lib/rust/Sorting";
 import { useView } from "../../lib/store";
+import type { Command } from "../actions/commands";
+import { nextSorting, type Sortable } from "../actions/menu";
+import type { Drag } from "../drag/drag";
 import type { Where } from "../tabs/tabs";
+import { enterDoes } from "./keys";
 import { type Line, layout, MOST_ROWS } from "./layout";
-import { BEST_FIRST, type List } from "./list";
+import type { List, Naming } from "./list";
+import { NameField } from "./NameField";
 import { COLUMNS, Row } from "./Row";
-import { isSelected } from "./selection";
+import { isSelected, only, rowsOf } from "./selection";
 
 /** The header and the names of the columns float over the rows, so the first ones start below. */
 const UNDER_HEADER = 80;
 const MARGIN = 8;
+/** As high as the pill with the space around it, so the last rows can be scrolled out from under it. */
+const PILL = 52;
 
 /** With two panes there are two lists, and each has its own number. */
 export const rowId = (list: number, row: number) => `file-${list}-${row}`;
-
-/** Where Enter opens something. The search field has the same keys. */
-export const whereTo = ({ ctrlKey, shiftKey }: Pick<KeyboardEvent, "ctrlKey" | "shiftKey">) =>
-  shiftKey ? "other_pane" : ctrlKey ? "new_tab" : "here";
 
 type FileListProps = {
   list: List;
   /** The box that scrolls and that the keys go to. */
   box: RefObject<HTMLDivElement | null>;
+  /** Something floats over the end of the list. */
+  hasPill: boolean;
   onOpen: (entry: Entry, where: Where) => void;
+  onDo: (command: Command) => void;
   onSort: (sorting: Sorting) => void;
+  onSaveName: (list: List, since?: number, naming?: Naming) => void;
+  drag: Drag;
+  onGiveUpName: () => void;
 };
 
-export function FileList({ list, box, onOpen, onSort }: FileListProps) {
+export function FileList(props: FileListProps) {
+  const { list, box, hasPill, onOpen, onDo, onSort, onSaveName, drag, onGiveUpName } = props;
   const { text } = useLanguage();
   const view = useView(list);
-  const { rows, found, source, cursor, selection, scroll, reveal } = view;
+  const { rows, found, source, cursor, selection, naming, scroll, reveal } = view;
   const lines = useMemo(() => layout(rows, found), [rows, found]);
+  // The file with the cursor is the one that gets a name. Its row stays when it is scrolled away, or
+  // the field would lose the keys
+  const kept = naming ? lines.lineOf(cursor) : undefined;
+  const withKept = (range: Range) => {
+    const shown = defaultRangeExtractor(range);
+    const isThere = kept === undefined || kept >= range.count || shown.includes(kept);
+    return isThere ? shown : [...shown, kept].sort((a, b) => a - b);
+  };
   const virtual = useVirtualizer({
     count: lines.lines,
     getScrollElement: () => box.current,
@@ -52,8 +69,9 @@ export function FileList({ list, box, onOpen, onSort }: FileListProps) {
     overscan: 10,
     paddingStart: UNDER_HEADER,
     scrollPaddingStart: UNDER_HEADER,
-    paddingEnd: MARGIN,
-    scrollPaddingEnd: MARGIN,
+    paddingEnd: hasPill ? PILL : MARGIN,
+    scrollPaddingEnd: hasPill ? PILL : MARGIN,
+    rangeExtractor: withKept,
     initialOffset: () => list.top,
   });
   const shown = virtual.getVirtualItems();
@@ -73,7 +91,10 @@ export function FileList({ list, box, onOpen, onSort }: FileListProps) {
     virtual.scrollToIndex(line, { align: "auto" });
   }, [reveal, virtual, lines]);
 
-  const onScreen = shown.map(({ index }) => lines.at(index)).filter((line) => line.is === "row");
+  const onScreen = shown
+    .filter(({ index }) => index !== kept)
+    .map(({ index }) => lines.at(index))
+    .filter((line) => line.is === "row");
   const first = onScreen[0]?.row;
   const last = onScreen.at(-1)?.row;
   useEffect(() => {
@@ -86,10 +107,22 @@ export function FileList({ list, box, onOpen, onSort }: FileListProps) {
   });
 
   const onKeyDown = (event: KeyboardEvent) => {
-    const entry = list.current();
-    if (event.key === "Enter" && !event.altKey && entry) onOpen(entry, whereTo(event));
-    else if (!list.press(event.nativeEvent)) return;
+    // What is typed in a name is for that field
+    if (event.target instanceof HTMLInputElement) return;
+    if (event.key === "Enter" && !event.altKey) {
+      if (!event.repeat) onDo(enterDoes(event));
+    } else if (!list.press(event.nativeEvent)) return;
     event.preventDefault();
+  };
+  const onPress = (event: MouseEvent, row: number) => {
+    const entry = list.row(row);
+    if (!entry) return;
+    drag.press(event, () => {
+      const { list: number, selection } = list.view;
+      const isOneOfThem = isSelected(selection, entry.id);
+      list.point(row);
+      return { rows: rowsOf(number, isOneOfThem ? selection : only([entry.id])) };
+    });
   };
   const onEmptySpace = (event: MouseEvent) => {
     if (event.target instanceof Element && !event.target.closest("[role=option]")) {
@@ -117,7 +150,9 @@ export function FileList({ list, box, onOpen, onSort }: FileListProps) {
         aria-activedescendant={rows > 0 ? rowId(view.list, cursor) : undefined}
         tabIndex={0}
         // A row that was clicked takes the keys with it when it is scrolled away, so the list has them
-        onFocus={() => box.current?.focus()}
+        onFocus={(event) => {
+          if (!(event.target instanceof HTMLInputElement)) box.current?.focus();
+        }}
         onKeyDown={onKeyDown}
         onClick={onEmptySpace}
         onScroll={(event) => {
@@ -131,7 +166,10 @@ export function FileList({ list, box, onOpen, onSort }: FileListProps) {
             if (line.is !== "row") {
               return <Heading key={line.is} line={line} top={start} height={size} rows={rows} />;
             }
-            const entry = list.row(line.row);
+            // The row with the field can be far away from the ones that are loaded
+            const entry = index === kept ? list.current() : list.row(line.row);
+            const named = naming && naming.id === entry?.id ? naming : undefined;
+            const isSaving = named?.state === "saving";
             return (
               <Row
                 key={entry?.id ?? `row ${line.row}`}
@@ -141,11 +179,23 @@ export function FileList({ list, box, onOpen, onSort }: FileListProps) {
                 rows={rows}
                 top={start}
                 height={size}
-                entry={entry}
+                entry={entry && isSaving ? { ...entry, name: named.typed, marks: [] } : entry}
+                field={
+                  named && !isSaving ? (
+                    <NameField
+                      list={list}
+                      naming={named}
+                      isFolder={entry?.is_folder ?? false}
+                      onSave={onSaveName}
+                      onGiveUp={onGiveUpName}
+                    />
+                  ) : undefined
+                }
                 isSelected={entry !== undefined && isSelected(selection, entry.id)}
                 hasCursor={line.row === cursor}
                 isStill={!virtual.isScrolling}
                 onSelect={list.select}
+                onPress={onPress}
                 onOpen={onOpen}
               />
             );
@@ -191,7 +241,7 @@ function Heading({ line, top, height, rows }: HeadingProps) {
 }
 
 type ColumnNameProps = {
-  column: Exclude<Column, "best">;
+  column: Sortable;
   view: List["view"];
   onSort: (sorting: Sorting) => void;
 };
@@ -200,10 +250,6 @@ function ColumnName({ column, view, onSort }: ColumnNameProps) {
   const { text } = useLanguage();
   const { sorting, found } = view;
   const isOn = sorting.by === column;
-  // The newest and the largest files are what people look for
-  const first = column !== "name";
-  const next = { by: column, descending: isOn ? !sorting.descending : first };
-  const isDone = found !== null && isOn && sorting.descending !== first;
   const Direction = sorting.descending ? CaretDownIcon : CaretUpIcon;
   const look = {
     name: "",
@@ -216,8 +262,7 @@ function ColumnName({ column, view, onSort }: ColumnNameProps) {
       title={found?.is_cut ? text.tooManyToSort : text.sortBy(text[column])}
       aria-pressed={isOn}
       disabled={found?.is_cut}
-      // The third click on a column of results puts the best ones first again
-      onClick={() => onSort(isDone ? BEST_FIRST : next)}
+      onClick={() => onSort(nextSorting(view, column))}
       className={`flex h-6 min-w-0 items-center gap-1 rounded-row enabled:hover:text-ink disabled:opacity-55 ${look[column]} ${isOn ? "text-ink" : ""}`}
     >
       {text[column]}

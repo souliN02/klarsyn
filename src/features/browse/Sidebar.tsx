@@ -108,9 +108,10 @@ function Entry({ path, title, isCurrent, onOpen, children }: EntryProps) {
     <button
       type="button"
       title={title ?? path}
+      data-drop={path}
       aria-current={isCurrent ? "page" : undefined}
       onClick={() => onOpen(path)}
-      className={`relative flex w-full items-center gap-2.5 rounded-row px-3 text-left ${title ? "h-11 pb-2.5" : "h-8.5"} ${isCurrent ? "bg-row-on" : "hover:bg-row-hover"}`}
+      className={`relative flex w-full items-center gap-2.5 rounded-row px-3 text-left data-target:bg-row-on ${title ? "h-11 pb-2.5" : "h-8.5"} ${isCurrent ? "bg-row-on" : "hover:bg-row-hover"}`}
     >
       {children}
     </button>

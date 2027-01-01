@@ -22,7 +22,8 @@ async function start(saved: Saved = { tabs: [one(A)], tab: 0 }) {
 
 const entry = (path: string, is_folder: boolean): Entry => {
   const name = path.split("\\").at(-1) ?? "";
-  return { id: 1, path, name, is_folder, is_hidden: false, marks: [], size: 0, modified: 0 };
+  const plain = { is_hidden: false, is_pending: false, marks: [], size: 0, modified: 0 };
+  return { id: 1, path, name, is_folder, ...plain };
 };
 
 test("tabs come back as they were, and only the one on the screen is opened", async () => {

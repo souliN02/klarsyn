@@ -138,6 +138,7 @@ export class Tabs extends Store<TabsView> {
   open = async (entry: Entry, where: Where) => {
     const { path, is_folder } = entry;
     const { pane } = this;
+    pane.tell(null);
     if (where === "other_pane") {
       this.split();
       const other = this.tab.panes[1 - this.tab.active] as Pane;
@@ -152,6 +153,22 @@ export class Tabs extends Store<TabsView> {
     } else {
       await pane.showInFolder(path);
     }
+  };
+
+  /**
+   * Opens several at once: files with their own programs, and each folder in a new tab. As with one
+   * file, Ctrl+Enter shows where a result is and doesn't open it, and that works for one at a time.
+   */
+  openAll = async (entries: Entry[], where: Where) => {
+    const { pane } = this;
+    const files = entries.filter((entry) => !entry.is_folder);
+    const folders = entries.filter((entry) => entry.is_folder);
+    const opensFiles = where === "here" || pane.list === pane.folder;
+    pane.tell(opensFiles || folders.length > 0 ? null : (text) => text.oneAtATime);
+    // Files first, because a new tab leaves this pane, and nobody would see what went wrong
+    for (const file of opensFiles ? files : []) await pane.openItem(file);
+    for (const { path } of folders) await this.add(path);
+    this.pane.giveKeys();
   };
 
   #newTab(folders: string[], active = 0): Tab {

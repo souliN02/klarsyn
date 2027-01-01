@@ -1,5 +1,5 @@
 import { FolderOpenIcon } from "@phosphor-icons/react";
-import { type MouseEvent, memo } from "react";
+import { type MouseEvent, memo, type ReactNode } from "react";
 import { FileIcon } from "../../components/FileIcon";
 import { useLanguage } from "../../lib/language";
 import type { Entry } from "../../lib/rust/Entry";
@@ -26,13 +26,17 @@ type RowProps = {
   isSelected: boolean;
   hasCursor: boolean;
   isStill: boolean;
+  /** Takes the place of the name while somebody changes it. */
+  field: ReactNode;
   onSelect: (row: number, how: How) => void;
+  /** The mouse goes down on this row, which can be the start of a drag. */
+  onPress: (event: MouseEvent, row: number) => void;
   onOpen: (entry: Entry, where: Where) => void;
 };
 
 export const Row = memo(function Row(props: RowProps) {
-  const { id, kind, row, rows, top, height, entry, isSelected, hasCursor, onSelect, onOpen } =
-    props;
+  const { id, kind, row, rows, top, height, entry, isSelected, hasCursor } = props;
+  const { onSelect, onPress, onOpen } = props;
   const onClick = ({ ctrlKey, shiftKey }: MouseEvent) =>
     onSelect(row, shiftKey ? "range" : ctrlKey ? "toggle" : "only");
   const padding = kind === "result" ? "pt-[7px]" : "";
@@ -47,9 +51,12 @@ export const Row = memo(function Row(props: RowProps) {
       tabIndex={-1}
       title={kind === "result" ? entry?.path : entry?.name}
       style={{ top, height }}
+      data-drop={entry?.is_folder ? entry.path : undefined}
+      onMouseDown={(event) => onPress(event, row)}
       onClick={onClick}
       onDoubleClick={() => entry && onOpen(entry, "here")}
-      className={`group/row ${COLUMNS[kind]} ${padding} absolute right-0 left-2 rounded-row ${isSelected ? "bg-row-on" : "hover:bg-row-hover"} ${hasCursor ? "outline-ink-2/60 -outline-offset-1 group-focus-visible/list:outline-1" : ""}`}
+      // Hidden files have a dimmed icon already, and that must not get dimmed twice
+      className={`group/row ${COLUMNS[kind]} ${padding} ${entry?.is_pending ? "*:opacity-55" : ""} absolute right-0 left-2 rounded-row data-target:bg-row-on ${isSelected ? "bg-row-on" : "hover:bg-row-hover"} ${hasCursor ? "outline-ink-2/60 -outline-offset-1 group-focus-visible/list:outline-1" : ""}`}
     >
       {entry ? (
         <Cells {...props} entry={entry} />
@@ -60,7 +67,8 @@ export const Row = memo(function Row(props: RowProps) {
   );
 });
 
-function Cells({ kind, entry, isSelected, isStill, onOpen }: RowProps & { entry: Entry }) {
+function Cells(props: RowProps & { entry: Entry }) {
+  const { kind, entry, isSelected, isStill, field, onOpen } = props;
   const { text, size, date } = useLanguage();
   const colour = isSelected ? "" : "text-ink-2";
   const showInFolder = (event: MouseEvent) => {
@@ -73,13 +81,15 @@ function Cells({ kind, entry, isSelected, isStill, onOpen }: RowProps & { entry:
         <FileIcon item={entry} isStill={isStill} />
       </span>
       {kind === "file" ? (
-        <span className="truncate font-name">{entry.name}</span>
+        (field ?? <span className="truncate font-name">{entry.name}</span>)
       ) : (
         <>
-          <div className="min-w-0">
-            <div className="truncate font-name leading-4.5">
-              <Marked name={entry.name} marks={entry.marks} />
-            </div>
+          <div className="grid min-w-0">
+            {field ?? (
+              <div className="truncate font-name leading-4.5">
+                <Marked name={entry.name} marks={entry.marks} />
+              </div>
+            )}
             {/* From right to left, so a long path loses its beginning. The end says more */}
             <div className={`truncate text-left text-path leading-4 [direction:rtl] ${colour}`}>
               <bdi dir="ltr">{folderOf(entry)}</bdi>
