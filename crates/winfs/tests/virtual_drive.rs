@@ -7,69 +7,11 @@ mod testing;
 
 use std::{
     fs::{self, File},
-    path::{Path, PathBuf},
-    process::Command,
+    path::Path,
 };
 
 use klarsyn_winfs::{FileError, LeftOut, Progress, copy_files, is_same_drive, measure, move_files};
 use testing::*;
-
-/// A drive of 64 MB without a letter. It is a folder in the sandbox.
-struct VirtualDrive {
-    /// Everything of this test.
-    sandbox: PathBuf,
-}
-
-impl VirtualDrive {
-    /// `diskpart` takes a path up to the first space, so there can't be one in `sandbox`.
-    fn new(sandbox: PathBuf) -> Self {
-        let drive = Self { sandbox };
-        fs::create_dir(drive.folder()).unwrap();
-        let (file, folder) = (drive.file(), drive.folder());
-        let (file, folder) = (file.display(), folder.display());
-        drive.diskpart(&[
-            &format!("create vdisk file={file} maximum=64 type=expandable"),
-            &format!("select vdisk file={file}"),
-            "attach vdisk",
-            "create partition primary",
-            "format fs=ntfs label=klarsyn quick",
-            &format!("assign mount={folder}"),
-        ]);
-        drive
-    }
-
-    fn file(&self) -> PathBuf {
-        self.sandbox.join("drive.vhdx")
-    }
-
-    /// Where the files of the drive are.
-    fn folder(&self) -> PathBuf {
-        self.sandbox.join("drive")
-    }
-
-    fn diskpart(&self, lines: &[&str]) {
-        let script = self.sandbox.join("diskpart.txt");
-        fs::write(&script, lines.join("\r\n")).unwrap();
-        let program = r"C:\Windows\System32\diskpart.exe";
-        let done = Command::new(program)
-            .arg("/s")
-            .arg(script)
-            .output()
-            .unwrap();
-        let said = String::from_utf8_lossy(&done.stdout);
-        // Not an `assert`, because this also runs at the end of a test that has failed
-        if !done.status.success() {
-            println!("{said}");
-        }
-    }
-}
-
-impl Drop for VirtualDrive {
-    fn drop(&mut self) {
-        let select = format!("select vdisk file={}", self.file().display());
-        self.diskpart(&[&select, "detach vdisk"]);
-    }
-}
 
 fn move_one(from: &Path, to: &Path, progress: &Progress) -> Result<Vec<LeftOut>, FileError> {
     let moved = move_files(&[(from.into(), to.into())], progress).remove(0)?;

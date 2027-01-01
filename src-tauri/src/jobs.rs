@@ -552,6 +552,7 @@ mod tests {
         actions::{Failed, Outcome},
         list::Named,
         plan::is_there,
+        testing::{self, VirtualDrive},
     };
 
     /// The app around the jobs, without a window and with a clipboard of its own.
@@ -639,6 +640,16 @@ mod tests {
         }
     }
 
+    /// Every path, and after a `=` what is in it when that isn't the path itself.
+    fn lines(tree: Tree) -> Vec<String> {
+        let lines = tree.into_iter().map(|(path, content)| match content {
+            None => path + "\\",
+            Some(content) if content == path => path,
+            Some(content) => format!("{path}={content}"),
+        });
+        lines.collect()
+    }
+
     /// Nobody else can do anything with the file until this is dropped.
     fn hold(path: &Path) -> File {
         let mut options = OpenOptions::new();
@@ -710,17 +721,8 @@ mod tests {
             tree
         }
 
-        /// Every path, and after a `=` what is in it when that isn't the path itself.
         fn lines(&self) -> Vec<String> {
-            let lines = self
-                .tree()
-                .into_iter()
-                .map(|(path, content)| match content {
-                    None => path + "\\",
-                    Some(content) if content == path => path,
-                    Some(content) => format!("{path}={content}"),
-                });
-            lines.collect()
+            lines(self.tree())
         }
 
         fn items(&self, paths: &[&str]) -> Items {
@@ -2580,6 +2582,86 @@ mod tests {
         assert!(outcome.was_stopped && outcome.made.is_empty());
         assert!(!is_there(&desk.at(r"to\film")));
         assert!(is_there(&desk.at(r"to\a")), "{undone:?}");
+    }
+
+    /// Everything is copied there, and the originals go when the copies are the same.
+    #[test]
+    #[ignore = "makes a virtual drive, which needs admin rights"]
+    fn files_go_to_another_drive_and_back() {
+        let sandbox = testing::sandbox("jobs-drive");
+        let drive = VirtualDrive::new(testing::long_name(&sandbox));
+        let there = drive.folder().join("files");
+        fs::create_dir(&there).unwrap();
+        let into = there.to_str().unwrap();
+        let desk = Desk::new("jobs-two-drives", &[r"f\a", r"f\dot.", r"f\sub\b", "z"]);
+        link(&desk.at(r"f\link"), &desk.at("f"));
+        assert!(!klarsyn_winfs::is_same_drive(&desk.folder, &there));
+        let has_come = || {
+            let mut tree = Tree::new();
+            read(&there, "", &mut tree);
+            lines(tree)
+        };
+        let before = desk.lines();
+        let nothing = [""; 0];
+
+        println!("-- All of it goes, and all of it comes back");
+        let outcome = desk.end(desk.shift(&["f", "z"], into));
+        assert_eq!(
+            (outcome.failures, desk.lines(), has_come()),
+            (0, vec![], before.clone())
+        );
+        assert_eq!(desk.undo().failures, 0);
+        assert_eq!((desk.lines(), has_come()), (before.clone(), vec![]));
+
+        println!("-- A program reads one of them, so that one can be copied and not deleted");
+        let held = testing::hold(&desk.at(r"f\a"));
+        let outcome = desk.end(desk.shift(&["f"], into));
+        drop(held);
+        let expected = [("f", &Reason::OnlyCopied), ("a", &Reason::InUse)];
+        assert_eq!(reasons(&outcome), expected);
+        assert_eq!(desk.lines(), before);
+        // `dot.` can't go to a Recycle Bin, so this asks
+        let (_, undone) = desk.answer_all(desk.start(Action::Undo), &[(GoOn, false)]);
+        assert_eq!((undone.failures, desk.lines()), (0, before.clone()));
+        assert_eq!(has_come(), nothing);
+
+        println!("-- A folder with that name is there already, and one of the files is in both");
+        desk.write(&format!(r"{into}\f\dot."), "old");
+        let job = desk.shift(&["f"], into);
+        let (asked, outcome) = desk.answer_all(job, &[(Replace, false), (GoOn, false)]);
+        // The reason is the name, or that this drive has no Recycle Bin at all
+        assert_eq!(asked[0], "dot. for dot. and 0");
+        assert!(asked[1].starts_with(r#"1 3 ["dot."] "#), "{asked:?}");
+        assert_eq!((outcome.failures, desk.lines()), (0, vec!["z".to_owned()]));
+        assert_eq!(has_come(), before[..before.len() - 1]);
+        assert_eq!(desk.undo().failures, 0);
+        assert_eq!(
+            (desk.lines(), has_come()),
+            (before.clone(), vec!["f\\".to_owned()])
+        );
+
+        println!("-- It doesn't fit");
+        let large = (desk.at("large"), there.join("large"));
+        File::create(&large.0).unwrap().set_len(100 << 20).unwrap();
+        let outcome = desk.end(desk.shift(&["large"], into));
+        assert_eq!(reasons(&outcome), [("large", &Reason::Full)]);
+        assert!(is_there(&large.0) && !is_there(&large.1));
+        fs::remove_file(large.0).unwrap();
+
+        println!("-- With or without a Recycle Bin, nothing goes for good without a question");
+        let file = there.join("bin.txt");
+        fs::write(&file, "bin").unwrap();
+        let job = desk.recycle(&[file.to_str().unwrap()]);
+        match desk.wait(job, |stage| !is_busy(stage)).stage {
+            Stage::Done(outcome) => {
+                println!("it has one");
+                assert!(!is_there(&file) && outcome.failures == 0);
+                assert_eq!(desk.undo().failures, 0);
+            }
+            Stage::Asking { question } => println!("it asks: {question:?}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(fs::read_to_string(&file).unwrap(), "bin");
     }
 
     // Random actions

@@ -17,6 +17,9 @@ mod search;
 mod settings;
 #[cfg(test)]
 mod stand_in;
+#[cfg(test)]
+#[path = "../../crates/winfs/src/testing.rs"]
+mod testing;
 mod walk;
 mod work;
 
