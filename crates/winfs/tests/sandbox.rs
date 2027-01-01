@@ -159,6 +159,10 @@ fn a_way_up_and_out_of_the_sandbox_is_refused() {
     let inside = sandbox("check up");
     let outside = outside("up from the sandbox");
     let before = tree(&outside);
+    if inside.components().next() != outside.components().next() {
+        println!("`..` doesn't lead to another drive, and that is how it is on GitHub's machine");
+        return;
+    }
     // From the sandbox up to the drive, and then down to the folder in `target`
     let up: PathBuf = inside.components().skip(2).map(|_| "..").collect();
     let down: PathBuf = outside.components().skip(2).collect();
