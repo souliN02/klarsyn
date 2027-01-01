@@ -1,5 +1,5 @@
 import { WarningCircleIcon, XIcon } from "@phosphor-icons/react";
-import { type ReactNode, useEffect, useRef } from "react";
+import { type MouseEvent, type ReactNode, useEffect, useRef } from "react";
 import { type Speech, useLanguage } from "../../lib/language";
 import { useNames } from "../../lib/names";
 import type { Entry } from "../../lib/rust/Entry";
@@ -7,10 +7,12 @@ import type { Settings } from "../../lib/rust/Settings";
 import type { Sorting } from "../../lib/rust/Sorting";
 import type { Choices } from "../../lib/settings";
 import { useView } from "../../lib/store";
+import type { Command } from "../actions/commands";
+import type { Drag } from "../drag/drag";
 import { describe, WalkLine } from "../search/StatusLine";
 import type { Where } from "../tabs/tabs";
-import { FileList } from "./FileList";
-import type { ListView } from "./list";
+import { FileList, rowId } from "./FileList";
+import type { List, ListView, Naming } from "./list";
 import { PaneHeader } from "./PaneHeader";
 import { type Pane, whyNot } from "./pane";
 import { sizeOf } from "./selection";
@@ -19,6 +21,9 @@ import { sizeOf } from "./selection";
 const LOOK = 250;
 /** While there is more to come, the rest should be there as soon as it can be. */
 const LOOK_FOR_MORE = 50;
+/** Where the menu opens when the keyboard asks for it: under the name, or below the header. */
+const BESIDE = 40;
+const BELOW_HEADER = 84;
 
 type PaneViewProps = {
   pane: Pane;
@@ -27,18 +32,27 @@ type PaneViewProps = {
   isActive: boolean;
   onActivate: (pane: Pane) => void;
   onOpen: (entry: Entry, where: Where) => void;
+  onDo: (command: Command) => void;
+  /** Opens the menu for what is selected, or for the folder when that is nothing. */
+  onMenu: (x: number, y: number, isByKey: boolean) => void;
+  onSort: (pane: Pane, sorting: Sorting) => void;
+  onSaveName: (list: List, since?: number, naming?: Naming) => void;
+  drag: Drag;
   onChange: (change: Partial<Settings>) => void;
   /** Only with two panes. */
   onSwitch: (() => void) | undefined;
+  /** What floats over the end of the list, if anything. */
+  pill: ReactNode;
   /** How complete the index is. Only one of two panes has to say that. */
   children: ReactNode;
 };
 
 /** A folder or the results of a search, with everything that belongs to it. */
 export function PaneView(props: PaneViewProps) {
-  const { pane, choices, isActive, onActivate, onOpen, onChange, onSwitch, children } = props;
+  const { pane, choices, isActive, onActivate, onOpen, onDo, onMenu, onSort, onSaveName } = props;
+  const { drag, onChange, onSwitch, pill, children } = props;
   const { text } = useLanguage();
-  const { step, notice } = useView(pane);
+  const { notice } = useView(pane);
   const { settings } = useView(choices);
   useView(pane.folder);
   useView(pane.results);
@@ -52,7 +66,18 @@ export function PaneView(props: PaneViewProps) {
 
   // After whatever has put the list on the screen
   useEffect(() => {
-    if (isActive && pane.takeKeys()) (box.current ?? section.current)?.focus();
+    if (!isActive) return;
+    const focus = () => {
+      const name = box.current?.querySelector("input");
+      (name ?? box.current ?? section.current)?.focus();
+    };
+    if (pane.takeKeys()) focus();
+    // What had the keys is gone, such as a field or an empty folder. A moment later, because a click
+    // gives them to something else first
+    const timer = setTimeout(() => {
+      if ([document.body, section.current].includes(document.activeElement as HTMLElement)) focus();
+    });
+    return () => clearTimeout(timer);
   });
 
   useEffect(() => {
@@ -70,31 +95,50 @@ export function PaneView(props: PaneViewProps) {
     };
   }, [pane]);
 
-  const sort = (sorting: Sorting) => {
-    if (found) {
-      pane.sort(sorting);
+  const giveUpName = () => {
+    list.stopNaming();
+    pane.tell(null);
+  };
+
+  const openMenu = (event: MouseEvent) => {
+    const { target, button, clientX, clientY } = event;
+    // A field has the menu of the browser, which can copy and paste text
+    if (!(target instanceof Element) || target.closest("input, header, footer")) return;
+    const row = target.closest("[role=option]")?.ariaPosInSet;
+    if (row || button === 2) {
+      if (row) list.point(Number(row) - 1);
+      else list.selectNothing();
+      onMenu(clientX, clientY, false);
       return;
     }
-    choices.sort(step.folder, sorting);
-    pane.folder.arrange(choices.arrangement(step.folder));
-    pane.giveKeys();
+    // The menu key, or Shift+F10, which come from whatever has the keys
+    const area = event.currentTarget.getBoundingClientRect();
+    const place = document.getElementById(rowId(list.view.list, list.view.cursor));
+    const { left, bottom } = place?.getBoundingClientRect() ?? area;
+    const isThere = place !== null && bottom > area.top && bottom < area.bottom;
+    onMenu(left + BESIDE, isThere ? bottom : area.top + BELOW_HEADER, true);
   };
 
   const results = isInFolder ? text.resultsIn(query, searched?.name ?? "") : text.resultsFor(query);
   return (
+    // biome-ignore lint/a11y/noStaticElementInteractions: the keyboard has keys for all of this too
     <section
       ref={section}
       tabIndex={-1}
       aria-current={isActive}
+      // Results aren't in one folder, so there only the rows of folders take files
+      data-drop={found ? undefined : source.folder}
       onMouseDownCapture={() => onActivate(pane)}
       onFocusCapture={() => onActivate(pane)}
-      className={`@container relative flex min-w-0 flex-1 flex-col overflow-hidden rounded-pane border bg-sheet outline-none ${isActive ? "border-accent" : "border-edge max-[899px]:hidden"}`}
+      onContextMenu={openMenu}
+      className={`@container relative flex min-w-0 flex-1 flex-col overflow-hidden rounded-pane border bg-sheet outline-none data-target:border-accent data-target:shadow-[inset_0_0_0_1px_var(--accent)] ${isActive ? "border-accent" : "border-edge max-[899px]:hidden"}`}
     >
       <PaneHeader
         pane={pane}
         title={found && results}
         settings={settings}
         onChange={onChange}
+        onNewFolder={() => onDo("new_folder")}
         onSwitch={onSwitch}
       />
       {rows > 0 && !problem ? (
@@ -102,8 +146,13 @@ export function PaneView(props: PaneViewProps) {
           key={list === pane.results ? "results" : "folder"}
           list={list}
           box={box}
+          hasPill={pill !== null}
           onOpen={onOpen}
-          onSort={sort}
+          onDo={onDo}
+          onSort={(sorting) => onSort(pane, sorting)}
+          onSaveName={onSaveName}
+          drag={drag}
+          onGiveUpName={giveUpName}
         />
       ) : (
         <Emptiness
@@ -112,6 +161,7 @@ export function PaneView(props: PaneViewProps) {
           folder={isInFolder ? searched?.name : undefined}
         />
       )}
+      {pill}
       {notice && (
         <div
           role="alert"

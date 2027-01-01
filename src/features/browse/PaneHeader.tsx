@@ -2,6 +2,7 @@ import {
   ArrowsLeftRightIcon,
   CaretLeftIcon,
   CaretRightIcon,
+  FolderPlusIcon,
   PushPinIcon,
   SlidersHorizontalIcon,
 } from "@phosphor-icons/react";
@@ -22,12 +23,14 @@ type PaneHeaderProps = {
   title: string | null;
   settings: Settings;
   onChange: (change: Partial<Settings>) => void;
+  onNewFolder: () => void;
   /** Only with two panes. In a narrow window just one of them is on the screen. */
   onSwitch: (() => void) | undefined;
 };
 
 /** Floats over the rows: where this is, and the way to other places. */
-export function PaneHeader({ pane, title, settings, onChange, onSwitch }: PaneHeaderProps) {
+export function PaneHeader(props: PaneHeaderProps) {
+  const { pane, title, settings, onChange, onNewFolder, onSwitch } = props;
   const { text } = useLanguage();
   const { step, canGoBack, canGoForward, isTyping } = useView(pane);
   const { folder } = step;
@@ -55,6 +58,9 @@ export function PaneHeader({ pane, title, settings, onChange, onSwitch }: PaneHe
       )}
       {title === null && (
         <>
+          <HeaderButton label={text.newFolder} onClick={onNewFolder}>
+            <FolderPlusIcon size={18} />
+          </HeaderButton>
           <HeaderButton label={isPinned ? text.unpin : text.pin} isOn={isPinned} onClick={pin}>
             <PushPinIcon size={18} weight={isPinned ? "fill" : "regular"} />
           </HeaderButton>

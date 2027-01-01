@@ -14,6 +14,7 @@ export function speak(language: Language, now = () => new Date()) {
   const time = new Intl.DateTimeFormat(locale, { hour: "2-digit", minute: "2-digit" });
   const day = new Intl.DateTimeFormat(locale, { day: "numeric", month: "short" });
   const dayAndYear = new Intl.DateTimeFormat(locale, { dateStyle: "medium" });
+  const exact = new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" });
 
   return {
     language,
@@ -38,6 +39,8 @@ export function speak(language: Language, now = () => new Date()) {
       if (date.getFullYear() === today.getFullYear()) return day.format(date);
       return dayAndYear.format(date);
     },
+    /** With day and time, for whoever compares two files. */
+    moment: (seconds: number) => (seconds === 0 ? "" : exact.format(new Date(seconds * 1000))),
   };
 }
 

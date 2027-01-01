@@ -1,13 +1,20 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import type { Action } from "./rust/Action";
 import type { Address } from "./rust/Address";
+import type { Answer } from "./rust/Answer";
 import type { Arrangement } from "./rust/Arrangement";
+import type { Dragged } from "./rust/Dragged";
 import type { Drive } from "./rust/Drive";
 import type { Entry } from "./rust/Entry";
+import type { Items } from "./rust/Items";
+import type { Job } from "./rust/Job";
 import type { Loaded } from "./rust/Loaded";
 import type { Opened } from "./rust/Opened";
 import type { Overview } from "./rust/Overview";
 import type { Place } from "./rust/Place";
+import type { Rows } from "./rust/Rows";
 import type { Settings } from "./rust/Settings";
 import type { Sorting } from "./rust/Sorting";
 import type { Status } from "./rust/Status";
@@ -53,6 +60,48 @@ export const idsBetween = (list: number, from: number, to: number) =>
 /** The next row from `start` on, and after the last one again from the top. */
 export const rowStartingWith = (list: number, letters: string, start: number) =>
   invoke<number | null>("row_starting_with", { list, letters, start });
+/** The rows with these real names, as the id and the row of each. */
+export const findRows = (list: number, names: string[]) =>
+  invoke<[id: number, row: number][]>("find_rows", { list, names });
+/** The selected rows, also those that were scrolled away, but not more than `most`. */
+export const chosenRows = (rows: Rows, most: number) =>
+  invoke<Entry[]>("chosen_rows", { rows, most });
+
+/** Waits at most a tenth of a second, so a small job is done when it comes back. */
+export const startAction = (action: Action) => invoke<Job>("start_action", { action });
+/** A job that is done is in the answer once. */
+export const jobs = () => invoke<Job[]>("jobs");
+/** `forAll` gives the same answer to the other questions like this one. */
+export const answerJob = (job: number, answer: Answer, forAll: boolean) =>
+  invoke<void>("answer_job", { job, answer, forAll });
+export const stopJob = (job: number) => invoke<void>("stop_job", { job });
+
+/** Drags these files as Windows does, also into other programs. This is done when the drag is over. */
+export const startDrag = (items: Items) => invoke<void>("start_drag", { items });
+/** Says which folder is under the pointer while files are over the window, or that there is none. */
+export const aim = (folder: string | null) => invoke<void>("aim", { folder });
+/** Tells what happens to files over the window. Returns a function that stops it. */
+export function watchDrags(tell: (dragged: Dragged) => void) {
+  const stop = listen<Dragged>("drag", ({ payload }) => tell(payload));
+  return () => {
+    stop.then((unlisten) => unlisten());
+  };
+}
+
+export const putOnClipboard = (items: Items, isCut: boolean) =>
+  invoke<void>("put_on_clipboard", { items, isCut });
+/** As text, with one path on every line. */
+export const copyPaths = (items: Items) => invoke<void>("copy_paths", { items });
+/** There are files on the clipboard. */
+export const canPaste = () => invoke<boolean>("can_paste");
+
+/** Lets somebody choose the program. Fails with a `NotOpened`, and so do the next three. */
+export const openWith = (path: string) => invoke<void>("open_with", { path });
+export const showProperties = (path: string) => invoke<void>("show_properties", { path });
+export const openTerminal = (folder: string) => invoke<void>("open_terminal", { folder });
+export const openCode = (folder: string) => invoke<void>("open_code", { folder });
+/** VS Code is installed. */
+export const hasCode = () => invoke<boolean>("has_code");
 
 export const drives = () => invoke<Drive[]>("drives");
 /** What these folders are called on the screen. */

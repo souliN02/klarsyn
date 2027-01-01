@@ -69,7 +69,9 @@ function TabButton({ tab, pane, isOn, onShow, onClose }: TabButtonProps) {
   return (
     <div
       ref={box}
-      className={`flex h-7 max-w-52 shrink items-center rounded-row ${isOn ? "min-w-24 bg-sheet font-semibold" : "min-w-9 hover:bg-row-hover"}`}
+      data-tab={isOn ? undefined : tab.id}
+      data-drop={query ? undefined : step.folder}
+      className={`flex h-7 max-w-52 shrink items-center rounded-row data-target:bg-row-on ${isOn ? "min-w-24 bg-sheet font-semibold" : "min-w-9 hover:bg-row-hover"}`}
     >
       <button
         type="button"

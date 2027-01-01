@@ -1,3 +1,5 @@
+import type { Rows } from "../../lib/rust/Rows";
+
 /**
  * Which rows are selected: these ids and, after Ctrl+A, all that were there at that moment. Files
  * that come later have a higher id, so nobody deletes a file that was never on the screen.
@@ -24,6 +26,13 @@ export const isSelected = (selection: Selection, id: number) =>
 
 export const sizeOf = ({ ids, all }: Selection) =>
   ids.size + (all ? all.count - all.except.size : 0);
+
+/** The same for Rust, which finds the files behind the ids. */
+export const rowsOf = (list: number, { ids, all }: Selection): Rows => ({
+  list,
+  ids: [...ids],
+  all: all && { until: all.until, except: [...all.except] },
+});
 
 export function toggle(selection: Selection, id: number): Selection {
   const change = (ids: ReadonlySet<number>) =>
