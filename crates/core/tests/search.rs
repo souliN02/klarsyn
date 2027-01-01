@@ -2,7 +2,7 @@
 // Clippy's own exception for tests skips the helper functions in this file
 #![allow(clippy::unwrap_used)]
 
-use klarsyn_core::{Details, Index, Position, Query, ROOT, Results, search};
+use klarsyn_core::{Details, Index, Position, Query, ROOT, Results, is_in_system_folder, search};
 
 const FOLDER: u32 = 0x10;
 
@@ -209,6 +209,22 @@ fn a_part_with_a_backslash_looks_at_the_whole_path() {
     finds(&index, "\\skole?k*\\", &below);
     finds(&index, "\\skole\\kokken??lan", &below[..1]);
     assert_eq!(index.search(&Query::parse("\\"), 0).total, index.len());
+}
+
+/// The random tests compare this with the index, which has no capitals.
+#[test]
+fn a_path_says_whether_it_is_in_a_system_folder() {
+    for (path, is_folder, expected) in [
+        ("C:\\Windows\\notepad.exe", false, true),
+        ("C:\\Program Files", true, true),
+        ("C:\\Users\\me\\AppData\\Local\\a.txt", false, true),
+        ("C:\\Users\\Windows\\a.txt", false, false),
+        ("C:\\code\\target", true, true),
+        ("C:\\code\\target", false, false), // a file with that name
+        ("node_modules", true, false),      // without its path nobody knows
+    ] {
+        assert_eq!(is_in_system_folder(path, is_folder), expected, "{path}");
+    }
 }
 
 #[test]

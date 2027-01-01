@@ -844,6 +844,8 @@ mod tests {
         assert_eq!((news.rows, news.left_out, news.gone), (1, 0, vec![1]));
         assert_eq!(rows(&lists, list), [there(2, "b")]);
         assert_eq!(check(&lists, list, &[]).unwrap(), None);
+        // Or the folder would be read again at every look, as long as the job goes on
+        assert!(!lists.get(list).unwrap().may_be_different());
 
         // It wasn't deleted after all. The new id keeps it from being selected without being seen
         lists.overlay.end(1, vec![]);
@@ -891,9 +893,16 @@ mod tests {
         // A file that is replaced keeps its row. One that only gets other capitals has a new name
         let (a, b) = (folder.join("a"), folder.join("b"));
         let new = vec![coming(a.clone()), coming(folder.join("B"))];
-        lists.overlay.set(2, vec![a, b.clone()], new);
+        let replace = || {
+            lists
+                .overlay
+                .set(2, vec![a.clone(), b.clone()], new.clone())
+        };
+        replace();
         check().unwrap();
         assert_eq!(rows(&lists, list), [pending(1, "a"), pending(4, "B")]);
+        // The folder is read again, and nothing is different
+        replace();
         assert_eq!(check(), None);
         fs::rename(b, folder.join("B")).unwrap();
         check();
@@ -1183,6 +1192,7 @@ mod tests {
         let new = vec![coming(names[3].clone())];
         overlay.set(1, [&going[..], &names[3..]].concat(), new);
         let news = window.check(list, &[6]).unwrap();
+        assert!(!window.lists.get(list).unwrap().may_be_different());
         let found = news.found.unwrap();
         assert_eq!((news.rows, news.places), (4, vec![Some(3)]));
         assert_eq!((found.total, found.in_system_folders), (4, 1));
@@ -1281,6 +1291,20 @@ mod tests {
             let system = chosen.iter().filter(|file| file.in_system_folder);
             assert_eq!((chosen.len(), system.count()), (2, 2), "{query}");
         }
+    }
+
+    /// The sandbox is in `AppData`, and whoever has opened such a folder knows where they are.
+    #[tokio::test]
+    async fn a_file_in_an_open_folder_is_never_called_a_system_file() {
+        let (lists, folder) = (Lists::default(), sandbox("lists-system-open"));
+        fs::write(folder.join("a"), "").unwrap();
+        let (list, _) = open(&lists, &folder).await.unwrap();
+        let (ids, all) = (vec![1], None);
+        let chosen = Chosen {
+            path: folder.join("a"),
+            in_system_folder: false,
+        };
+        assert_eq!(lists.chosen(&Rows { list, ids, all }), [chosen]);
     }
 
     #[test]
