@@ -1,5 +1,6 @@
 //! Everything in the app that calls Windows.
 
+mod admin;
 pub mod clipboard;
 mod drag;
 mod drives;

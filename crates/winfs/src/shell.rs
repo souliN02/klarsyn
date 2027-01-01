@@ -15,9 +15,9 @@ use windows::{
         Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES,
         System::{
             Com::{
-                CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
-                CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile,
-                STGM_READ,
+                CLSCTX_INPROC_SERVER, COINIT, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+                COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+                CoUninitialize, IPersistFile, STGM_READ,
             },
             Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW},
             Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject},
@@ -395,12 +395,25 @@ pub(crate) fn shown_name(path: &Path) -> Option<String> {
 pub(crate) fn on_shell_thread<T: Send>(
     work: impl FnOnce() -> windows::core::Result<T> + Send,
 ) -> io::Result<T> {
+    on_thread(COINIT_APARTMENTTHREADED, work)
+}
+
+/// The same for what comes from another process. All threads of this kind may use what one of them
+/// has got.
+pub(crate) fn on_shared_thread<T: Send>(
+    work: impl FnOnce() -> windows::core::Result<T> + Send,
+) -> io::Result<T> {
+    on_thread(COINIT_MULTITHREADED, work)
+}
+
+fn on_thread<T: Send>(
+    kind: COINIT,
+    work: impl FnOnce() -> windows::core::Result<T> + Send,
+) -> io::Result<T> {
     let done = thread::scope(|scope| {
         let thread = scope.spawn(|| {
             // SAFETY: the thread is new, and gives this back before it ends.
-            unsafe {
-                CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok()?
-            };
+            unsafe { CoInitializeEx(None, kind | COINIT_DISABLE_OLE1DDE).ok()? };
             let done = work();
             // SAFETY: this belongs to the call above, and `work` has let go of everything.
             unsafe { CoUninitialize() };

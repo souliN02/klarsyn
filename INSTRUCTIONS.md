@@ -666,7 +666,7 @@ None of these use Ctrl+Alt, because that is AltGr on a Danish keyboard and Ctrl+
 |---|---|---|
 | The Recycle Bin and back, moving on the same drive | `IFileOperation` on its own STA thread, the engine that Explorer uses | Files get the permissions of the folder they come to. A plain rename keeps the old ones, and Klarsyn does that with names and paths that this engine can't work with |
 | Copying, moving to another drive, deleting for good, renaming, new folders and files | Our own code, with `\\?\` paths | Every name and every length works, links stay links, and nothing can be overwritten: `CopyFileExW` and `MoveFileExW` are told to fail when the name exists |
-| What needs admin rights | Our own code is refused, and then `IFileOperation` does the same thing with `FOFX_SHOWELEVATIONPROMPT` | Windows asks for the rights, once for everything that was refused. After a no it doesn't ask again in the same action. Two cases still ask for every file: replacing, and moving from another drive. A protected original on its way to another drive is only copied |
+| What needs admin rights | Our own code is refused first. Then `IFileOperation` tries it without those rights and finds the real reason, such as an open file. What is still refused goes to an `IFileOperation` in another process, which has admin rights from the start (the COM elevation moniker, `admin.rs`) | Windows asks once for a whole action, and after a no not again. Klarsyn itself never gets those rights, and lets go of the other process when the action is done. A protected original on its way to another drive is only copied |
 
 `IFileOperation` has traps that its documentation doesn't mention. All of these were tried on Windows 11, build 26300:
 
@@ -676,7 +676,7 @@ None of these use Ctrl+Alt, because that is AltGr on a Danish keyboard and Ctrl+
 | A path over 260 characters, also of a file deep in a folder | It can't go to the Recycle Bin | Look for it first, and ask |
 | The name exists already | It overwrites it, because `FOF_NOCONFIRMATION` says yes to everything | Always set `FOF_RENAMEONCOLLISION` |
 | A folder gets a name that is taken, while a file in it is open for a moment | `MoveFileExW` says "access denied" and not "exists". The engine then waits, and makes up another name | Look for the name before the engine is asked. Always use the place that it gives back, or Ctrl+Z takes somebody else's file |
-| Somebody says no to admin rights | The same answer as after a stop | It is a no when nobody has stopped the job |
+| It asks for admin rights itself, with `FOFX_SHOWELEVATIONPROMPT` | It reports every file as refused, and once more as done after a yes. Of nine files it did two after the yes, reported one of them in the name of the other, left out seven, and said that all went well | Never set that flag. Ask before the work begins, and give everything to an engine that has the rights already |
 | Copying a junction | It copies what the junction leads to. For a junction in a folder it makes an empty folder | Copy links with `CreateDirectoryExW` and `COPY_FILE_COPY_SYMLINK` |
 | `nul`, and names that end in a dot or a space | It doesn't find them | Our own code. They can't go to the Recycle Bin, so ask |
 | `page.htm` has a folder `page_files` beside it | The folder goes along without a word | `FOF_NO_CONNECTED_ELEMENTS` |
@@ -985,7 +985,7 @@ Bekir reads the Danish lines before release.
 - **`service`:** the trust test from section 7 on a small virtual NTFS drive made with `diskpart`. Pipe tests as a normal user: a second pipe with the same name must fail, too long messages must be refused, and names from another profile must not come back.
 - **Text files for tests:** a `.docx` with a word cut into pieces, a PDF with words split over lines, a scanned PDF without text, one with a password, a broken one, and a very large text file.
 - **React:** Vitest for selection, keys and the search box, including answers that arrive in the wrong order.
-- **GitHub Actions** on `windows-latest` for every pull request, with two jobs side by side. One runs `npm ci`, `npm run check` and the jobs of the app between two drives. The other one runs the trust test and the tests of files on another drive and on a full one (`cargo test -p klarsyn-service -p klarsyn-winfs -- --ignored`). That machine runs as administrator, so virtual drives work there. On a normal computer those tests are skipped. A second workflow builds the installer and tries it, but only when the service or the installer can have changed, because it takes long.
+- **GitHub Actions** on `windows-latest` for every pull request, with two jobs side by side. One runs `npm ci`, `npm run check` and the jobs of the app between two drives. The other one runs the trust test and the tests of files on another drive and on a full one (`cargo test -p klarsyn-service -p klarsyn-winfs -- --ignored`). That machine runs as administrator, so virtual drives work there. On a normal computer those tests are skipped. The question for admin rights needs somebody who answers it, so that test is run by hand: `cargo test -p klarsyn-winfs -- --ignored --nocapture admin_rights`. A second workflow builds the installer and tries it, but only when the service or the installer can have changed, because it takes long.
 
 ---
 

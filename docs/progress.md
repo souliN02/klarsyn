@@ -28,6 +28,7 @@
 - **The virtual drive tests** need admin rights, so only CI runs them. The one of the service prints a seed. The environment variable `KLARSYN_SEED` makes the same random changes again, also for the random file actions of the app.
 - **A second drive without admin rights.** `subst T: <a folder in the sandbox>` gives that folder a letter, and then Klarsyn takes it for another drive. `subst T: /d` takes the letter away.
 - **A finished app that can't touch real files** comes from `npx tauri build --no-bundle`. The scripts that drive it with the mouse, the keys and a window of Explorer are in `target/e2e` on Bekir's laptop, with the same warning about `cargo clean`.
+- **The question for admin rights** has a test that somebody must answer: `cargo test -p klarsyn-winfs -- --ignored --nocapture admin_rights`. Say yes, yes and no. It only uses files in the sandbox, which it makes so that changing them needs admin rights.
 - **Windows' engine can ask something itself** when a check of ours is missing, and then a test stands still. Bekir would see that question on his screen. `target/hidden.exe` runs a program on a desktop that nobody sees.
 
 ## Phase 5
@@ -37,7 +38,7 @@
 | Line | State |
 |---|---|
 | A test proves that the sandbox check stops writes outside the sandbox | Yes. It tries every function that changes files, in four places outside the sandbox, two of them through a link, and nothing changes there. Another test tries it with `..` in the path |
-| Copy, move, rename, delete, new folder and undo pass every `winfs` test in section 17 | Yes, 71 tests. GitHub's machine runs two more, with a second drive, a full drive and symbolic links. The app also does random copies, moves, renames, deletes and undos on real files, and takes all of them back at the end |
+| Copy, move, rename, delete, new folder and undo pass every `winfs` test in section 17 | Yes, 72 tests. GitHub's machine runs two more, with a second drive, a full drive and symbolic links. The app also does random copies, moves, renames, deletes and undos on real files, and takes all of them back at the end |
 | Copy and paste, and drag and drop, work both ways with Explorer. Files can be dragged into the other pane, and over a tab to open it | Yes, in the finished app with the real mouse, the real clipboard and a window of Explorer |
 | The keys for file actions work on a Danish keyboard | Yes. All of them were pressed as physical keys on the Danish layout, and the result was looked up on the disk |
 | Deleting a folder that holds a junction leaves the junction's target untouched | Yes, tested for the Recycle Bin and for good |
@@ -56,6 +57,7 @@ The other numbers are in `docs/benchmarks.md`.
 
 - **Windows' engine has traps** that nobody has written down. The worst one: a file that is too big for the Recycle Bin is deleted for good, and Windows says "to the Recycle Bin" while it does that. Section 12 has all of them.
 - **Dragging is our own code.** `tauri-plugin-drag` can't offer a copy and a move at the same time, and Tauri doesn't say which keys are held.
+- **Admin rights** didn't work at first. Bekir made a folder in `C:\Program Files` with the installed version, said yes, and was told that it failed, although it was there. Windows' engine reports a file as refused before it reports it as done, when it asks for the rights itself. It also left files out without a word. Now Klarsyn asks first, once for a whole action.
 - **Two jobs never work on the same files.** That wasn't in the plan. Without it, somebody could delete a folder that looked empty while its files still waited to be moved.
 - **Ctrl+Z waits** while something newer is going on. Otherwise it would take back what was done before that.
 - **Five reviews at the end** looked for lost files, crashes and things that aren't true, and proved more than 30 mistakes. All of them are fixed, and nearly all have a test now. The worst: a program saves a file while its folder moves to another drive, and the new version is lost.
@@ -67,8 +69,8 @@ The other numbers are in `docs/benchmarks.md`.
 
 - Not there: redo, files straight from an e-mail or a zip file, and a list that scrolls while files are held at its edge.
 - In a narrow window F7 and F8 go to the other pane, although nobody sees that one.
-- Replacing files in a protected folder asks for admin rights for each of them, until somebody says no.
-- Nobody has tried yet: the question for admin rights, a real USB stick, and a screen with another scale than 100%.
+- A new folder in a protected place asks twice, once to make it and once to give it its name.
+- Nobody has tried yet: a real USB stick, and a screen with another scale than 100%.
 - Copying and deleting many small files is as fast as Windows' own engine, and no faster. Phase 8 is about that.
 
 ## Phase 4

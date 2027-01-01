@@ -107,6 +107,46 @@ pub fn is_shared(path: &Path) -> bool {
     found.contains(&text(path.parent().unwrap()))
 }
 
+/// As long as this is there, nobody can make or take away anything in a folder without admin rights.
+/// What is new in it belongs to this user again, so the test can clean up.
+pub struct Protected(PathBuf);
+
+pub fn protect(folder: &Path) -> Protected {
+    let me = run("whoami", &[]);
+    let (admins, me) = ("*S-1-5-32-544", me.trim());
+    for item in fs::read_dir(folder).unwrap() {
+        let (read, all) = (format!("{me}:RX"), format!("{admins}:F"));
+        let rights = ["/inheritance:r", "/grant:r", &all, "/grant:r", &read];
+        run(
+            "icacls",
+            &[&[&*text(&item.unwrap().path())], &rights[..]].concat(),
+        );
+    }
+    let (read, all) = (format!("{me}:RX"), format!("{admins}:(OI)(CI)F"));
+    let new = format!("{me}:(OI)(CI)(IO)F");
+    let rights = [
+        "/inheritance:r",
+        "/grant:r",
+        &all,
+        "/grant:r",
+        &read,
+        "/grant",
+        &new,
+    ];
+    run("icacls", &[&[&*text(folder)], &rights[..]].concat());
+    Protected(folder.to_owned())
+}
+
+pub fn unprotect(folder: &Path) {
+    run("icacls", &[&text(folder), "/reset", "/T", "/Q"]);
+}
+
+impl Drop for Protected {
+    fn drop(&mut self) {
+        unprotect(&self.0);
+    }
+}
+
 pub fn run(program: &str, arguments: &[&str]) -> String {
     let done = Command::new(program).args(arguments).output().unwrap();
     let said = String::from_utf8_lossy(&done.stdout).into_owned();

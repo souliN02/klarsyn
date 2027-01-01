@@ -32,6 +32,7 @@ use windows::{
 };
 
 use crate::{
+    admin::Admin,
     engine,
     error::FileError,
     folder::exactly,
@@ -43,8 +44,8 @@ use crate::{
 #[derive(Clone, Debug, Default)]
 pub struct Progress {
     counts: Arc<Counts>,
-    /// Somebody has said no when Windows asked for admin rights, and won't hear it again.
-    was_refused: Arc<AtomicBool>,
+    /// One answer counts for all steps of a job.
+    admin: Arc<Mutex<Admin>>,
 }
 
 #[derive(Debug, Default)]
@@ -57,12 +58,21 @@ struct Counts {
 }
 
 impl Progress {
-    /// For a step that may not be stopped half way. A no still counts for all of them.
+    /// For a step that may not be stopped half way. It has the same admin rights as the others.
     pub fn alone(&self) -> Self {
         Self {
             counts: Arc::default(),
-            was_refused: self.was_refused.clone(),
+            admin: self.admin.clone(),
         }
+    }
+
+    /// The job is done. From here on it has no admin rights any more.
+    pub fn end(&self) {
+        *self.admin() = Admin::NotAsked;
+    }
+
+    pub(crate) fn admin(&self) -> MutexGuard<'_, Admin> {
+        self.admin.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// How many files and bytes are done. Files and folders are counted the way `measure` does.
@@ -91,14 +101,6 @@ impl Progress {
 
     pub fn is_stopped(&self) -> bool {
         self.counts.is_stopped.load(Relaxed)
-    }
-
-    pub(crate) fn refuse(&self) {
-        self.was_refused.store(true, Relaxed);
-    }
-
-    pub(crate) fn was_refused(&self) -> bool {
-        self.was_refused.load(Relaxed)
     }
 
     pub(crate) fn go_on(&self) -> Result<(), FileError> {
@@ -197,8 +199,8 @@ fn can_engine_copy(from: &Path, to: &Path, progress: &Progress) -> Result<(), Fi
 }
 
 /// When Windows refuses something, its engine finds the real reason, such as an open file in the
-/// folder. In a finished build it asks for admin rights if they would help, once for all of them.
-/// `can` says why it isn't asked about a file.
+/// folder. In a finished build it also does what needs admin rights. `can` says why it isn't asked
+/// about a file.
 fn or_engine<F, T>(
     files: &[F],
     mut done: Vec<Result<T, FileError>>,
@@ -306,8 +308,8 @@ unsafe extern "system" fn while_copying(
 /// deleted or was changed in the meantime, that is given back and the original stays whole.
 ///
 /// After an error the original can be gone in part, but then the whole copy is there.
-// shortcut: this asks for admin rights once for every file, and never to delete an original. Hand
-// them to the engine together when somebody moves many files into a protected folder
+// shortcut: an original that only goes with admin rights stays, and the window says so. Hand it to the
+// engine when somebody wants to move a program to another drive
 pub(crate) fn move_by_copying(
     file: &(PathBuf, PathBuf),
     progress: &Progress,

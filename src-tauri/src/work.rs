@@ -100,6 +100,7 @@ impl<'a> Work<'a> {
 
     pub fn run(mut self, action: Action) {
         let done = self.act(action);
+        self.running.progress.end();
         self.outcome.was_stopped |= done.is_err();
         self.outcome.can_undo = !self.events.is_empty();
         // Whoever hears that the job is done can undo it from then on
@@ -489,8 +490,6 @@ impl Work<'_> {
 
     /// Puts a new file in the place of an old one. When that fails, the old one is back at once.
     /// `agreed` is the old one when somebody has agreed to lose it. Says whether the new one is there.
-    // shortcut: in a protected folder this asks for admin rights twice for every file, until somebody
-    // says no. Give Windows' engine all of them together when that happens to anybody
     pub fn replace(&mut self, put: Put, old: PathBuf, agreed: Option<Contents>) -> bool {
         if !is_there(&old) {
             return self.put(put);

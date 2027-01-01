@@ -20,16 +20,17 @@ use windows::{
         System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
         UI::Shell::{
             FILEOPERATION_FLAGS, FOF_NO_CONNECTED_ELEMENTS, FOF_NO_UI, FOF_RENAMEONCOLLISION,
-            FOF_WANTNUKEWARNING, FOFX_PRESERVEFILEEXTENSIONS, FOFX_RECYCLEONDELETE,
-            FOFX_SHOWELEVATIONPROMPT, FileOperation, IFileOperation, IFileOperationProgressSink,
-            IFileOperationProgressSink_Impl, IShellItem, SHCreateItemFromParsingName,
-            SHCreateItemFromRelativeName, TSF_DELETE_RECYCLE_IF_POSSIBLE,
+            FOF_WANTNUKEWARNING, FOFX_PRESERVEFILEEXTENSIONS, FOFX_RECYCLEONDELETE, FileOperation,
+            IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl,
+            IShellItem, SHCreateItemFromParsingName, SHCreateItemFromRelativeName,
+            TSF_DELETE_RECYCLE_IF_POSSIBLE,
         },
     },
-    core::{Error, HRESULT, HSTRING, PCWSTR, Ref, Result as Answer, implement},
+    core::{HRESULT, HSTRING, PCWSTR, Ref, Result as Answer, implement},
 };
 
 use crate::{
+    admin::Engines,
     error::FileError,
     files::{
         Arrived, LeftOut, Progress, check_free, check_into_itself, move_by_copying, rename_exactly,
@@ -37,7 +38,7 @@ use crate::{
     folder::{exactly, plain},
     look::{Contents, Fitting, fits, is_same_drive, measure},
     sandbox,
-    shell::{on_shell_thread, path_of},
+    shell::{on_shared_thread, on_shell_thread, path_of},
 };
 
 static OWNER: AtomicIsize = AtomicIsize::new(0);
@@ -156,8 +157,8 @@ fn way(from: &Path, to: &Path) -> Result<Way, FileError> {
     })
 }
 
-// What our own code was refused. Windows' engine finds the real reason, and in a finished build it
-// asks for admin rights if they would help. Whoever calls these has asked the sandbox.
+// What our own code was refused. Windows' engine finds the real reason, and does what needs admin
+// rights. Whoever calls these has asked the sandbox.
 
 /// Gives back where it is now, and so does `make`.
 pub(crate) fn rename(from: &Path, to: &Path) -> Result<PathBuf, FileError> {
@@ -238,6 +239,12 @@ impl Said {
         self.failed.push(LeftOut { path, why });
     }
 
+    /// This user may not do it, and nothing of it is at a new place.
+    fn is_refused(&self) -> bool {
+        let first = self.failed.first();
+        self.place.is_none() && first.is_some_and(|first| matches!(first.why, FileError::Forbidden))
+    }
+
     /// Only a file with a new place counts as done. One that was deleted for good has none.
     fn place(self) -> Result<PathBuf, FileError> {
         match (self.failed.into_iter().next(), self.place) {
@@ -258,18 +265,6 @@ fn other(reason: &str) -> FileError {
     FileError::Windows(io::Error::other(reason))
 }
 
-/// Windows gives the same answer when somebody has stopped the job and when somebody doesn't give it
-/// admin rights.
-fn reason(error: Error, progress: &Progress) -> FileError {
-    match error.into() {
-        FileError::Stopped if !progress.is_stopped() => {
-            progress.refuse();
-            FileError::Forbidden
-        }
-        why => why,
-    }
-}
-
 /// The engine's thread writes in it, through the sink of that file.
 type Shared = Arc<Mutex<Said>>;
 
@@ -286,19 +281,47 @@ fn one(
     said.unwrap_or_default()
 }
 
-/// Does the same with every file. That takes as few operations as possible, because each of them
-/// needs some milliseconds for itself. `add` says what to do with a file.
+/// Does the same with every file, and `add` says what. What is refused is tried once more with admin
+/// rights, if somebody gives them.
 fn each<T: Sync>(
     files: &[T],
     to_bin: bool,
     progress: &Progress,
     add: impl Fn(&Operation, &T, &IFileOperationProgressSink) -> Result<(), FileError> + Sync,
 ) -> Vec<Said> {
+    let mut all = each_with(None, &Vec::from_iter(files), to_bin, progress, &add);
+    let (mut refused, mut answers) = (Vec::new(), Vec::new());
+    for (file, said) in files.iter().zip(&mut all) {
+        if said.is_refused() {
+            refused.push(file);
+            answers.push(said);
+        }
+    }
+    if refused.is_empty() || progress.is_stopped() {
+        return all;
+    }
+    if let Some(engines) = progress.admin().engines() {
+        let again = each_with(Some(engines), &refused, to_bin, progress, &add);
+        for (answer, again) in answers.into_iter().zip(again) {
+            *answer = again;
+        }
+    }
+    all
+}
+
+/// That takes as few operations as possible, because each of them needs some milliseconds for itself.
+fn each_with<T: Sync>(
+    engines: Option<&Engines>,
+    files: &[&T],
+    to_bin: bool,
+    progress: &Progress,
+    add: &(impl Fn(&Operation, &T, &IFileOperationProgressSink) -> Result<(), FileError> + Sync),
+) -> Vec<Said> {
     if files.is_empty() {
         return Vec::new(); // or Windows would still need some milliseconds
     }
     let all: Vec<_> = files.iter().map(|_| Shared::default()).collect();
-    let done = on_shell_thread(|| {
+    let work = || {
         while !progress.is_stopped() {
             // An operation ends at the first file that is refused, and then the next one takes the
             // rest. Getting files ready takes time too, so that is never all of them
@@ -310,24 +333,28 @@ fn each<T: Sync>(
             let Some((_, first)) = rest.first() else {
                 break;
             };
-            let operation = Operation::new(to_bin, progress)?;
+            let operation = Operation::new(engines, to_bin, progress)?;
             for (file, said) in &rest {
                 let sink = Sink::start(to_bin, progress, Some(said));
                 if let Err(why) = add(&operation, file, &sink) {
                     open(said).fail(PathBuf::new(), why);
                 }
             }
-            // SAFETY: the engine belongs to this thread.
+            // SAFETY: the engine is the one of this thread.
             let ended = unsafe { operation.engine.PerformOperations() };
             // Something must come out of it, or this would go on forever
             if !open(first).is_over && !progress.is_stopped() {
-                let why = ended.err().map(|error| reason(error, progress));
+                let why = ended.err().map(FileError::from);
                 let why = why.unwrap_or_else(|| other("Windows did nothing with it"));
                 open(first).fail(PathBuf::new(), why);
             }
         }
         Ok(())
-    });
+    };
+    let done = match engines {
+        Some(_) => on_shared_thread(work),
+        None => on_shell_thread(work),
+    };
     let all = all.iter().map(|said| {
         let mut said = std::mem::take(&mut *open(said));
         if !said.is_over {
@@ -345,8 +372,9 @@ struct Operation {
     folders: RefCell<HashMap<PathBuf, IShellItem>>,
 }
 
-/// Our own checks come first. Most of these are there for when something changes after that.
-fn flags(to_bin: bool, may_ask: bool) -> FILEOPERATION_FLAGS {
+/// Our own checks come first. Most of these are there for when something changes after that. The
+/// engine never asks for admin rights itself, see `admin.rs`.
+fn flags(to_bin: bool) -> FILEOPERATION_FLAGS {
     let mut flags = FOF_NO_UI
         | FOF_RENAMEONCOLLISION
         | FOFX_PRESERVEFILEEXTENSIONS
@@ -355,24 +383,20 @@ fn flags(to_bin: bool, may_ask: bool) -> FILEOPERATION_FLAGS {
     if to_bin {
         flags |= FOFX_RECYCLEONDELETE | FOF_WANTNUKEWARNING;
     }
-    if may_ask {
-        flags |= FOFX_SHOWELEVATIONPROMPT;
-    }
     flags
 }
 
 impl Operation {
-    fn new(to_bin: bool, progress: &Progress) -> Answer<Self> {
-        // Only a finished build asks for admin rights, and only until somebody says no
-        let may_ask = cfg!(feature = "real-files") && !progress.was_refused();
-        let flags = flags(to_bin, may_ask);
+    fn new(engines: Option<&Engines>, to_bin: bool, progress: &Progress) -> Answer<Self> {
         // This one is only there to stop in the middle of a file
         let sink = Sink::start(false, progress, None);
-        // SAFETY: the engine is new and belongs to this thread.
+        // SAFETY: the engine is new, and only this thread has it.
         let engine = unsafe {
-            let engine: IFileOperation =
-                CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
-            engine.SetOperationFlags(flags)?;
+            let engine: IFileOperation = match engines {
+                Some(engines) => engines.engine()?,
+                None => CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?,
+            };
+            engine.SetOperationFlags(flags(to_bin))?;
             engine.SetOwnerWindow(owner())?;
             engine.Advise(&sink)?;
             engine
@@ -428,7 +452,7 @@ impl Operation {
 }
 
 /// Hears what Windows does with one file, and can stop it. Every file has its own, so what happens
-/// to one of them can't be taken for another.
+/// to one of them can't be taken for another. An engine in another process calls these on any thread.
 #[implement(IFileOperationProgressSink)]
 struct Sink {
     to_bin: bool,
@@ -480,12 +504,7 @@ impl Sink_Impl {
         said.is_over = true;
         if let Err(error) = done.ok() {
             let path = item.as_ref().and_then(path_of);
-            // When the first reason is already there, this is only what came of it
-            let why = match said.failed.is_empty() {
-                true => reason(error, &self.progress),
-                false => error.into(),
-            };
-            said.fail(path.unwrap_or_default(), why);
+            said.fail(path.unwrap_or_default(), error.into());
         } else if let Some(place) = new.as_ref().and_then(path_of) {
             add_size(&place, &self.progress);
             // A folder comes before what is in it
@@ -585,10 +604,14 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
 mod tests {
     use std::slice::from_ref;
 
-    use windows::Win32::UI::Shell::COPYENGINE_E_USER_CANCELLED;
+    use windows::{
+        Win32::{System::Com::IClientSecurity, UI::Shell::FOFX_SHOWELEVATIONPROMPT},
+        core::Interface,
+    };
 
     use super::*;
     use crate::{
+        admin::Admin,
         check_for_bin, sandbox,
         testing::{self, *},
     };
@@ -911,36 +934,91 @@ mod tests {
         assert_eq!(progress.done(), (1, 1));
     }
 
-    /// Windows gives the same answer for both, and nobody may hear a question again after a no.
+    /// The one with admin rights works like this. Nobody has to say yes here, because it has none.
     #[test]
-    fn a_no_to_admin_rights_is_not_a_stop() {
-        let answer = |progress: &Progress| {
-            let said = Shared::default();
-            let sink = Sink::start(false, progress, Some(&said));
-            let none = PCWSTR::null();
-            // SAFETY: there is nothing in this call but a number.
-            unsafe { sink.PostMoveItem(0, None, None, none, COPYENGINE_E_USER_CANCELLED, None) }
-                .unwrap();
-            std::mem::take(&mut *open(&said)).place().unwrap_err()
+    fn an_engine_in_another_process_tells_what_it_does() {
+        let folder = sandbox("other process");
+        let to = folder.join("to");
+        for name in ["a.txt", "open.txt", "c.txt"] {
+            write(&folder.join(name), name);
+        }
+        write(&folder.join("full").join("d.txt"), "d");
+        fs::create_dir(&to).unwrap();
+        let held = hold(&folder.join("open.txt"));
+        let names = ["a.txt", "open.txt", "c.txt", "full"];
+        let files = names.map(|name| (folder.join(name), to.join(name)));
+        let (engines, progress) = (Engines::without_rights(), Progress::default());
+        let move_to = |operation: &Operation, (from, to): &(PathBuf, PathBuf), sink: &_| {
+            operation.move_to(from, to, sink)
         };
-        let progress = Progress::default();
-        assert!(matches!(answer(&progress), FileError::Forbidden));
-        assert!(progress.was_refused() && progress.alone().was_refused());
-        let progress = Progress::default();
-        progress.stop();
-        assert!(matches!(answer(&progress), FileError::Stopped));
-        assert!(!progress.was_refused() && !progress.alone().is_stopped());
+        let files = Vec::from_iter(&files);
+        let said = each_with(Some(&engines), &files, false, &progress, &move_to);
+        drop(held);
+        let places: Vec<_> = said.into_iter().map(Said::place).collect();
+        for (name, place) in names.iter().zip(&places) {
+            match place {
+                Ok(place) => assert_eq!(name_of(place), *name),
+                Err(why) => assert!(matches!(why, FileError::InUse) && *name == "open.txt"),
+            }
+        }
+        assert!(places[1].is_err());
+        assert_eq!(progress.done(), (4, 11));
+        assert_eq!(name_of(&progress.place()), "full");
+        assert_eq!(tree(&to).len(), 4);
+    }
+
+    /// What Windows says first isn't the end of it. The window once said that a folder wasn't made, and
+    /// it was there.
+    #[test]
+    fn a_refused_file_is_done_when_the_job_has_admin_rights() {
+        for has_rights in [true, false] {
+            let folder = sandbox("second answer");
+            let (safe, free) = (folder.join("safe"), folder.join("free"));
+            fs::create_dir_all(&free).unwrap();
+            write(&safe.join("out.txt"), "out");
+            for name in ["a.txt", "b.txt", "c.txt"] {
+                write(&folder.join(name), name);
+            }
+            let files = [
+                (folder.join("a.txt"), safe.join("a.txt")),
+                (folder.join("b.txt"), free.join("b.txt")),
+                (safe.join("out.txt"), free.join("out.txt")),
+                (folder.join("c.txt"), safe.join("c.txt")),
+            ];
+            let protected = protect(&safe);
+            let progress = Progress::default();
+            *progress.admin() = match has_rights {
+                true => Admin::Given(Engines::without_rights()),
+                false => Admin::Refused,
+            };
+            let said = each(&files, false, &progress, |operation, (from, to), sink| {
+                // As if the engine in the other process could do more than this one
+                if operation.engine.cast::<IClientSecurity>().is_ok() {
+                    unprotect(&safe);
+                }
+                operation.move_to(from, to, sink)
+            });
+            drop(protected);
+            for ((_, to), said) in files.iter().zip(said) {
+                let is_refused = !has_rights && !to.ends_with("free\\b.txt");
+                match said.place() {
+                    Ok(place) => assert!(!is_refused && name_of(&place) == name_of(to)),
+                    Err(why) => assert!(is_refused && matches!(why, FileError::Forbidden)),
+                }
+                assert_eq!(is_there(to), !is_refused, "{to:?}");
+            }
+        }
     }
 
     #[test]
-    fn the_engine_never_overwrites_and_only_asks_when_it_may() {
-        let has = |flags: FILEOPERATION_FLAGS, one| flags.0 & one != FILEOPERATION_FLAGS(0).0;
-        for (to_bin, may_ask) in [(false, false), (false, true), (true, false), (true, true)] {
-            let flags = flags(to_bin, may_ask);
-            assert!(has(flags, FOF_RENAMEONCOLLISION.0));
-            assert_eq!(has(flags, FOFX_RECYCLEONDELETE.0), to_bin);
-            assert_eq!(has(flags, FOF_WANTNUKEWARNING.0), to_bin);
-            assert_eq!(has(flags, FOFX_SHOWELEVATIONPROMPT.0), may_ask);
+    fn the_engine_never_overwrites_and_never_asks_for_admin_rights_itself() {
+        let has = |flags: FILEOPERATION_FLAGS, one: FILEOPERATION_FLAGS| flags.0 & one.0 != 0;
+        for to_bin in [false, true] {
+            let flags = flags(to_bin);
+            assert!(has(flags, FOF_RENAMEONCOLLISION));
+            assert!(!has(flags, FOFX_SHOWELEVATIONPROMPT));
+            assert_eq!(has(flags, FOFX_RECYCLEONDELETE), to_bin);
+            assert_eq!(has(flags, FOF_WANTNUKEWARNING), to_bin);
         }
     }
 
