@@ -21,7 +21,7 @@ use tauri::async_runtime::spawn_blocking;
 use crate::{folders::drive_with, list::seconds};
 
 /// Later than this, a new search goes through the folder again.
-const GOOD_FOR: Duration = Duration::from_secs(60);
+pub const GOOD_FOR: Duration = Duration::from_secs(60);
 /// How many folders are listed at the same time, before what is in them can be found.
 const FOLDERS: usize = 256;
 

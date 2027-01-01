@@ -17,7 +17,7 @@ use crate::{
 };
 
 /// A row the way the window draws it.
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 pub struct Item {
     pub path: String,
@@ -74,6 +74,40 @@ pub async fn status(finder: State<'_, Finder>) -> Result<Status, Problem> {
 pub async fn open(path: PathBuf) -> Result<Option<PathBuf>, NotOpened> {
     let done = spawn_blocking(move || klarsyn_winfs::open(&path)).await;
     Ok(done.map_err(|error| NotOpened::Refused(error.to_string()))??)
+}
+
+/// Does something with a file or a folder on a worker thread.
+async fn with(path: PathBuf, work: fn(&Path) -> Result<(), OpenError>) -> Result<(), NotOpened> {
+    let done = spawn_blocking(move || work(&path)).await;
+    Ok(done.map_err(|error| NotOpened::Refused(error.to_string()))??)
+}
+
+/// Lets somebody choose the program.
+#[tauri::command]
+pub async fn open_with(path: PathBuf) -> Result<(), NotOpened> {
+    with(path, klarsyn_winfs::open_with).await
+}
+
+#[tauri::command]
+pub async fn show_properties(path: PathBuf) -> Result<(), NotOpened> {
+    with(path, klarsyn_winfs::show_properties).await
+}
+
+#[tauri::command]
+pub async fn open_terminal(folder: PathBuf) -> Result<(), NotOpened> {
+    with(folder, klarsyn_winfs::open_terminal).await
+}
+
+#[tauri::command]
+pub async fn open_code(folder: PathBuf) -> Result<(), NotOpened> {
+    with(folder, klarsyn_winfs::open_code).await
+}
+
+/// Whether VS Code is installed.
+#[tauri::command]
+pub async fn has_code() -> bool {
+    let has_code = spawn_blocking(klarsyn_winfs::has_code).await;
+    has_code.unwrap_or_default()
 }
 
 /// Windows asks for admin rights first.

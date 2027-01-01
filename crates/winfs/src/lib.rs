@@ -1,6 +1,7 @@
 //! Everything in the app that calls Windows.
 
 pub mod clipboard;
+mod drag;
 mod drives;
 mod engine;
 mod error;
@@ -14,6 +15,7 @@ mod shell;
 #[cfg(test)]
 mod testing;
 
+pub use drag::{Aim, Dragged, Effect, Landing, Outgoing};
 pub use drives::{Drive, drives};
 pub use engine::{Binned, Moved, move_files, recycle, restore, set_owner};
 pub use error::FileError;

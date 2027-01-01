@@ -67,6 +67,7 @@ export function fakeRust(folders: Record<string, string[]>, most = 100_000) {
     rows.map((row) => ({
       ...row,
       is_hidden: false,
+      is_pending: false,
       is_folder: row.path in folders,
       marks: [],
       size: 0,

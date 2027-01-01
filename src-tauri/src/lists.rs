@@ -12,14 +12,17 @@ use std::{
 
 use klarsyn_protocol::State as IndexState;
 use klarsyn_winfs::{Listed, folder_date, read_folder};
+use rayon::prelude::*;
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State, async_runtime::spawn_blocking};
 use tokio::{sync::OnceCell, time::timeout};
 
 use crate::{
+    actions::Rows,
     commands::NotOpened,
     folders::Folders,
     list::{Arrangement, Column, Entry, List, Named, ShownNames, Sorting},
+    overlay::{Ahead, Overlay},
     search::{FIRST_ROWS, Finder, Found, Outcome, Search},
 };
 
@@ -71,8 +74,20 @@ pub struct Opened {
     pub rows: Vec<Entry>,
 }
 
+/// A file behind a selected row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Chosen {
+    pub path: PathBuf,
+    /// It is under the heading "System and app folders".
+    pub in_system_folder: bool,
+}
+
 #[derive(Default)]
-pub struct Lists(Mutex<Numbered>);
+pub struct Lists {
+    numbered: Mutex<Numbered>,
+    /// What the jobs are doing. Every list shows that before it is true on the disk.
+    pub overlay: Arc<Overlay>,
+}
 
 #[derive(Default)]
 struct Numbered {
@@ -83,6 +98,7 @@ struct Numbered {
 /// One open list.
 struct Open {
     source: Source,
+    overlay: Arc<Overlay>,
     now: Mutex<Now>,
 }
 
@@ -101,6 +117,8 @@ struct Now {
     date: Option<u64>,
     read: Instant,
     took: Duration,
+    /// The number of the overlay that the list shows.
+    overlay: u64,
     /// Why the folder couldn't be read.
     problem: Option<io::Error>,
     /// Something is different since the window asked last, and these ids are gone.
@@ -113,7 +131,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Open {
-    fn new(source: Source, arrangement: Arrangement) -> Self {
+    fn new(source: Source, arrangement: Arrangement, overlay: Arc<Overlay>) -> Self {
         let now = Now {
             list: List::new(arrangement),
             arrangement,
@@ -122,11 +140,13 @@ impl Open {
             date: None,
             read: Instant::now(),
             took: Duration::ZERO,
+            overlay: 0,
             problem: None,
             news: None,
         };
         Self {
             source,
+            overlay,
             now: Mutex::new(now),
         }
     }
@@ -139,7 +159,8 @@ impl Open {
     /// Reads the folder, and takes over what is in it now.
     fn read_folder(self: &Arc<Self>, folder: &Path, shown: &ShownNames) {
         let start = Instant::now();
-        let files = self.files(folder, shown);
+        let ahead = self.overlay.now();
+        let files = self.files(folder, shown, &ahead);
         let mut now = lock(&self.now);
         let mut different = now.is_reading;
         match files {
@@ -158,11 +179,17 @@ impl Open {
             now.news.get_or_insert_default();
         }
         now.is_reading = false;
+        now.overlay = ahead.number();
         now.took = start.elapsed();
         now.read = Instant::now();
     }
 
-    fn files(self: &Arc<Self>, folder: &Path, shown: &ShownNames) -> io::Result<(u64, Vec<Named>)> {
+    fn files(
+        self: &Arc<Self>,
+        folder: &Path,
+        shown: &ShownNames,
+        ahead: &Ahead,
+    ) -> io::Result<(u64, Vec<Named>)> {
         // From before the reading, so a file that is made meanwhile is noticed the next time
         let date = folder_date(folder)?;
         let mut files = Vec::new();
@@ -171,14 +198,14 @@ impl Open {
             if files.len() == FIRST_FILES {
                 let mut now = lock(&self.now);
                 if now.is_reading {
-                    now.update(files.clone());
+                    now.update(with_coming(files.clone(), folder, shown, ahead));
                 }
             }
             if files.len() % 1000 == 0 && self.is_closed() {
                 break;
             }
         }
-        Ok((date, files))
+        Ok((date, with_coming(files, folder, shown, ahead)))
     }
 
     /// Searches again, and takes over all rows that there are now.
@@ -190,11 +217,14 @@ impl Open {
         is_wanted: impl Fn() -> bool,
     ) {
         let start = Instant::now();
+        let ahead = self.overlay.now();
         let is_good = lock(&self.now).is_good();
         let outcome = search.all(finder, folders, is_good, is_wanted);
+        let outcome = outcome.map(|outcome| marked(outcome, &ahead));
         let mut now = lock(&self.now);
-        if let Some(outcome) = outcome {
-            now.take(outcome);
+        match outcome {
+            Some(outcome) => now.take(outcome, &ahead),
+            None => now.mark(&ahead),
         }
         now.took = start.elapsed();
         now.read = Instant::now();
@@ -207,25 +237,35 @@ impl Open {
                 let shown = folders.map(|folders| folders.shown_in(folder));
                 self.read_folder(folder, &shown.unwrap_or_default());
             }
-            Source::Search(search) => {
+            Source::Search(search) if self.is_due() => {
                 self.search_again(search, finder, folders, || !self.is_closed());
             }
+            // Only a job has said something, and nobody has to wait for the service to see that
+            Source::Search(_) => lock(&self.now).mark(&self.overlay.now()),
         }
     }
 
-    fn may_be_different(&self) -> bool {
+    /// The last time was too long ago to go on with it.
+    fn is_due(&self) -> bool {
         let now = lock(&self.now);
         let is_older_than = |time: Duration| now.read.elapsed() > time.max(now.took * 50);
         match &self.source {
             Source::Search(_) => now.is_reading || is_older_than(SEARCH_AGAIN),
+            Source::Folder(_) => is_older_than(READ_AGAIN),
+        }
+    }
+
+    fn may_be_different(&self) -> bool {
+        let (is_reading, overlay, date) = {
+            let now = lock(&self.now);
+            (now.is_reading, now.overlay, now.date)
+        };
+        match &self.source {
             // Somebody is reading it already
-            Source::Folder(_) if now.is_reading => false,
-            Source::Folder(_) if is_older_than(READ_AGAIN) => true,
-            Source::Folder(folder) => {
-                let date = now.date;
-                drop(now);
-                date.is_none() || folder_date(folder).ok() != date
-            }
+            Source::Folder(_) if is_reading => false,
+            _ if overlay != self.overlay.number() || self.is_due() => true,
+            Source::Folder(folder) => date.is_none() || folder_date(folder).ok() != date,
+            Source::Search(_) => false,
         }
     }
 
@@ -265,16 +305,30 @@ impl Open {
         now.overview(gone, ids)
     }
 
-    fn rows(&self, start: usize, count: usize) -> Vec<Entry> {
-        let rows = |folder| lock(&self.now).list.rows(folder, start, count);
+    /// Where the names of the files are. A result has its whole path.
+    fn folder(&self) -> &Path {
         match &self.source {
-            Source::Folder(folder) => rows(folder),
-            Source::Search(search) => {
-                let mut rows = rows(Path::new("")); // a result has its whole path
-                search.mark(&mut rows);
-                rows
-            }
+            Source::Folder(folder) => folder,
+            Source::Search(_) => Path::new(""),
         }
+    }
+
+    fn rows(&self, start: usize, count: usize) -> Vec<Entry> {
+        let rows = lock(&self.now).list.rows(self.folder(), start, count);
+        self.marked(rows)
+    }
+
+    fn chosen_rows(&self, rows: &Rows, most: usize) -> Vec<Entry> {
+        let chosen = lock(&self.now).list.chosen_rows(self.folder(), rows, most);
+        self.marked(chosen)
+    }
+
+    /// Shows why each of these was found.
+    fn marked(&self, mut rows: Vec<Entry>) -> Vec<Entry> {
+        if let Source::Search(search) = &self.source {
+            search.mark(&mut rows);
+        }
+        rows
     }
 }
 
@@ -283,7 +337,31 @@ fn named(listed: Listed, shown: &ShownNames) -> Named {
         shown: shown.get(&listed.name).cloned(),
         listed,
         in_system_folder: false,
+        is_going: false,
+        is_pending: false,
     }
+}
+
+/// What is in the folder, and what is going to be in it.
+fn with_coming(
+    mut files: Vec<Named>,
+    folder: &Path,
+    shown: &ShownNames,
+    ahead: &Ahead,
+) -> Vec<Named> {
+    let missing = ahead.mark_folder(folder, &mut files).into_iter();
+    files.extend(missing.map(|listed| Named {
+        is_pending: true,
+        ..named(listed, shown)
+    }));
+    files
+}
+
+fn marked(mut outcome: Outcome, ahead: &Ahead) -> Outcome {
+    let is_walked = outcome.found.walked.is_some();
+    let files = outcome.files.par_iter_mut();
+    files.for_each(|file| ahead.mark_result(file, is_walked));
+    outcome
 }
 
 impl Now {
@@ -307,7 +385,24 @@ impl Now {
         self.found.as_ref().is_some_and(|found| found.is_cut)
     }
 
-    fn take(&mut self, outcome: Outcome) {
+    /// Shows what the jobs say by now, with the results that are here.
+    // shortcut: the list is locked while the disk is asked about deleted results, which takes 0.3 s
+    // for 20,000 in one folder. Ask before locking it when somebody sees rows come late
+    fn mark(&mut self, ahead: &Ahead) {
+        let is_walked = self
+            .found
+            .as_ref()
+            .is_some_and(|found| found.walked.is_some());
+        let gone = self.list.mark(|file| ahead.mark_result(file, is_walked));
+        if let Some(gone) = gone {
+            self.news.get_or_insert_default().extend(gone);
+        }
+        self.overlay = ahead.number();
+    }
+
+    /// Takes over what a search has found, after that was `marked`.
+    fn take(&mut self, outcome: Outcome, ahead: &Ahead) {
+        self.overlay = ahead.number();
         let Outcome {
             found,
             files,
@@ -333,14 +428,22 @@ impl Now {
     }
 
     fn overview(&self, gone: Vec<u32>, ids: &[u32]) -> Overview {
-        let found = self.found.as_ref().filter(|_| self.is_reading);
+        let found = self.found.clone().map(|mut found| {
+            // What goes away doesn't count any more
+            for file in self.list.going() {
+                found.total -= 1;
+                found.in_system_folders -= usize::from(file.in_system_folder);
+            }
+            found
+        });
+        let all = found.as_ref().filter(|_| self.is_reading);
         Overview {
-            rows: found.map_or(self.list.len(), Found::rows),
+            rows: all.map_or(self.list.len(), Found::rows),
             left_out: self.list.left_out(),
             is_reading: self.is_reading,
             newest: self.list.newest(),
             places: self.list.places(ids),
-            found: self.found.clone(),
+            found,
             gone,
         }
     }
@@ -348,7 +451,7 @@ impl Now {
 
 impl Lists {
     fn get(&self, list: u32) -> Option<Arc<Open>> {
-        lock(&self.0).open.get(&list).cloned()
+        lock(&self.numbered).open.get(&list).cloned()
     }
 
     /// Does something with a list on a worker thread, because a list can have a million files.
@@ -370,7 +473,8 @@ impl Lists {
         name: Option<&str>,
         shown: ShownNames,
     ) -> Result<Opened, NotOpened> {
-        let open = Arc::new(Open::new(Source::Folder(folder.clone()), arrangement));
+        let source = Source::Folder(folder.clone());
+        let open = Arc::new(Open::new(source, arrangement, self.overlay.clone()));
         let reader = open.clone();
         let reading = spawn_blocking(move || reader.read_folder(&folder, &shown));
         // What isn't there by then is found by `check`
@@ -406,14 +510,15 @@ impl Lists {
         finder: &Finder,
         folders: Option<&Folders>,
     ) -> Option<Opened> {
-        let outcome = search.first(finder, folders, id)?;
+        let ahead = self.overlay.now();
+        let outcome = marked(search.first(finder, folders, id)?, &ahead);
         let arrangement = Arrangement {
             sorting,
             folders_first: false,
             hidden_files: true,
         };
-        let open = Open::new(Source::Search(search), arrangement);
-        lock(&open.now).take(outcome);
+        let open = Open::new(Source::Search(search), arrangement, self.overlay.clone());
+        lock(&open.now).take(outcome, &ahead);
         let needs_all = path.is_some() || sorting != BEST_FIRST;
         if needs_all
             && lock(&open.now).is_reading
@@ -435,9 +540,17 @@ impl Lists {
         })
     }
 
+    /// The files behind the selected rows, from top to bottom. Rows that are gone are left out.
+    pub fn chosen(&self, rows: &Rows) -> Vec<Chosen> {
+        let Some(open) = self.get(rows.list) else {
+            return Vec::new();
+        };
+        lock(&open.now).list.chosen(open.folder(), rows)
+    }
+
     /// Gives the list its number.
     fn add(&self, open: Arc<Open>) -> u32 {
-        let mut numbered = lock(&self.0);
+        let mut numbered = lock(&self.numbered);
         numbered.last += 1;
         let list = numbered.last;
         numbered.open.insert(list, open);
@@ -547,9 +660,32 @@ pub async fn row_starting_with(
     Ok(lists.with(list, find).await.flatten())
 }
 
+/// The ids and the rows of all files with these real names, from top to bottom. Results in different
+/// folders can have the same one. Files without a row are left out.
+#[tauri::command]
+pub async fn find_rows(
+    list: u32,
+    names: Vec<String>,
+    lists: State<'_, Lists>,
+) -> Result<Vec<(u32, usize)>, ()> {
+    let rows = lists.with(list, move |open| lock(&open.now).list.find(&names));
+    Ok(rows.await.unwrap_or_default())
+}
+
+/// The first of the selected rows from top to bottom, and at most this many.
+#[tauri::command]
+pub async fn chosen_rows(
+    rows: Rows,
+    most: usize,
+    lists: State<'_, Lists>,
+) -> Result<Vec<Entry>, ()> {
+    let chosen = lists.with(rows.list, move |open| open.chosen_rows(&rows, most));
+    Ok(chosen.await.unwrap_or_default())
+}
+
 #[tauri::command]
 pub async fn close_list(list: u32, lists: State<'_, Lists>) -> Result<(), ()> {
-    lock(&lists.0).open.remove(&list);
+    lock(&lists.numbered).open.remove(&list);
     Ok(())
 }
 
@@ -561,7 +697,11 @@ mod tests {
     use klarsyn_winfs::ShownFolder;
 
     use super::*;
-    use crate::stand_in::{StandIn, row};
+    use crate::{
+        actions::AllBut,
+        overlay::Coming,
+        stand_in::{StandIn, row},
+    };
 
     fn sandbox(name: &str) -> PathBuf {
         let folder = std::env::temp_dir().join("klarsyn-sandbox").join(name);
@@ -659,6 +799,150 @@ mod tests {
         assert!(check(&lists, list, &[]).is_err());
     }
 
+    /// The id of every row, its name, and whether it is pending.
+    fn rows(lists: &Lists, list: u32) -> Vec<(u32, String, bool)> {
+        let rows = lists.get(list).unwrap().rows(0, 99).into_iter();
+        rows.map(|row| (row.id, row.item.name, row.is_pending))
+            .collect()
+    }
+
+    fn pending(id: u32, name: &str) -> (u32, String, bool) {
+        (id, name.into(), true)
+    }
+
+    fn there(id: u32, name: &str) -> (u32, String, bool) {
+        (id, name.into(), false)
+    }
+
+    fn coming(path: PathBuf) -> Coming {
+        let listed = Listed {
+            name: "the one it is a copy of".into(),
+            attributes: 0,
+            is_link: false,
+            size: 7,
+            modified: 0,
+        };
+        Coming { path, listed }
+    }
+
+    #[tokio::test]
+    async fn a_row_is_gone_before_its_file_is() {
+        let (lists, folder) = (Lists::default(), sandbox("lists-going"));
+        for name in ["a", "b"] {
+            fs::write(folder.join(name), name).unwrap();
+        }
+        let (list, _) = open(&lists, &folder).await.unwrap();
+        // Nobody waits for the disk to see this
+        lists.overlay.set(1, vec![folder.join("a")], vec![]);
+        let news = check(&lists, list, &[]).unwrap().unwrap();
+        assert_eq!((news.rows, news.left_out, news.gone), (1, 0, vec![1]));
+        assert_eq!(rows(&lists, list), [there(2, "b")]);
+        assert_eq!(check(&lists, list, &[]).unwrap(), None);
+
+        // It wasn't deleted after all. The new id keeps it from being selected without being seen
+        lists.overlay.end(1, vec![]);
+        assert_eq!(check(&lists, list, &[]).unwrap().unwrap().rows, 2);
+        assert_eq!(rows(&lists, list), [there(3, "a"), there(2, "b")]);
+        assert_eq!(fs::read(folder.join("a")).unwrap(), b"a");
+
+        // A folder takes everything in it along, also when it was opened under another spelling
+        let parent = folder.parent().unwrap().to_owned();
+        let other = PathBuf::from(folder.display().to_string().to_uppercase());
+        let (other, _) = open(&lists, &other).await.unwrap();
+        lists.overlay.set(2, vec![parent], vec![]);
+        for list in [list, other] {
+            assert_eq!(check(&lists, list, &[]).unwrap().unwrap().rows, 0);
+        }
+        lists.overlay.set(2, vec![], vec![]);
+        assert_eq!(check(&lists, list, &[]).unwrap().unwrap().rows, 2);
+    }
+
+    #[tokio::test]
+    async fn a_file_has_a_row_before_it_is_there() {
+        let (lists, folder) = (Lists::default(), sandbox("lists-coming"));
+        fs::write(folder.join("a"), "").unwrap();
+        let (list, _) = open(&lists, &folder).await.unwrap();
+        let check = || check(&lists, list, &[]).unwrap();
+
+        let new = ["b", "c", r"inner\d"].map(|name| coming(folder.join(name)));
+        lists.overlay.set(1, vec![], new.to_vec());
+        assert_eq!(check().unwrap().rows, 3);
+        let all = [there(1, "a"), pending(2, "b"), pending(3, "c")];
+        assert_eq!(rows(&lists, list), all);
+        let size = || lists.get(list).unwrap().rows(1, 1)[0].item.size;
+        assert_eq!((size(), check()), (7, None));
+
+        // It is still being written
+        fs::write(folder.join("b"), "four").unwrap();
+        news(&lists, list, &[]);
+        assert_eq!((rows(&lists, list), size()), (all.to_vec(), 4));
+
+        // One is done, and the other one never came
+        lists.overlay.end(1, vec![]);
+        assert_eq!(check().unwrap().gone, [3]);
+        assert_eq!(rows(&lists, list), [there(1, "a"), there(2, "b")]);
+
+        // A file that is replaced keeps its row. One that only gets other capitals has a new name
+        let (a, b) = (folder.join("a"), folder.join("b"));
+        let new = vec![coming(a.clone()), coming(folder.join("B"))];
+        lists.overlay.set(2, vec![a, b.clone()], new);
+        check().unwrap();
+        assert_eq!(rows(&lists, list), [pending(1, "a"), pending(4, "B")]);
+        fs::rename(b, folder.join("B")).unwrap();
+        check();
+        assert_eq!(rows(&lists, list), [pending(1, "a"), pending(4, "B")]);
+        lists.overlay.end(2, vec![]);
+        check().unwrap();
+        assert_eq!(rows(&lists, list), [there(1, "a"), there(4, "B")]);
+    }
+
+    #[tokio::test]
+    async fn what_was_cut_is_pending_until_the_clipboard_has_something_else() {
+        let (lists, folder) = (Lists::default(), sandbox("lists-cut-files"));
+        fs::write(folder.join("a"), "").unwrap();
+        let (list, _) = open(&lists, &folder).await.unwrap();
+        let number = klarsyn_winfs::clipboard::number();
+        lists.overlay.cut(vec![folder.join("a")], number);
+        check(&lists, list, &[]).unwrap().unwrap();
+        assert_eq!(rows(&lists, list), [pending(1, "a")]);
+        assert!(lists.overlay.is_pending(&folder.join("a")));
+
+        lists.overlay.clipboard_changes();
+        check(&lists, list, &[]).unwrap().unwrap();
+        assert_eq!(rows(&lists, list), [there(1, "a")]);
+    }
+
+    /// A job can end while the folder is being read.
+    #[tokio::test]
+    async fn rows_never_flicker_while_files_are_moved() {
+        let (lists, folder) = (Lists::default(), sandbox("lists-flicker"));
+        let name = |round: u32| folder.join(format!("file {round}"));
+        fs::write(name(0), "").unwrap();
+        let (list, _) = open(&lists, &folder).await.unwrap();
+        std::thread::scope(|scope| {
+            let job = scope.spawn(|| {
+                for round in 0..500 {
+                    let (from, to) = (name(round), name(round + 1));
+                    let (going, new) = (vec![from.clone()], vec![coming(to.clone())]);
+                    lists.overlay.set(1, going, new);
+                    fs::rename(&from, to).unwrap();
+                    lists.overlay.end(1, vec![from]);
+                }
+            });
+            let mut last = 0;
+            while !job.is_finished() {
+                let _ = check(&lists, list, &[]).unwrap();
+                let rows = rows(&lists, list);
+                let [(_, name, _)] = &rows[..] else {
+                    panic!("not one row: {rows:?}");
+                };
+                let round = name[5..].parse().unwrap();
+                assert!(round >= last, "{round} came after {last}");
+                last = round;
+            }
+        });
+    }
+
     /// A folder that takes longer than anybody wants to wait.
     #[test]
     fn the_first_files_are_there_before_the_rest() {
@@ -667,7 +951,7 @@ mod tests {
             fs::write(folder.join(format!("{number}")), "").unwrap();
         }
         let source = Source::Folder(folder.clone());
-        let slow = Arc::new(Open::new(source, Arrangement::default()));
+        let slow = Arc::new(Open::new(source, Arrangement::default(), Arc::default()));
         let check = |ids: &[u32]| slow.check(ids, &nobody(), None).unwrap();
         assert_eq!(check(&[]), None);
 
@@ -683,6 +967,16 @@ mod tests {
         let all = check(&[1]).unwrap();
         assert!(!all.is_reading && all.rows == 300 && all.places == first.places);
         assert_eq!(check(&[]), None);
+
+        // Files that are going away aren't there for a moment either
+        let overlay = Arc::<Overlay>::default();
+        overlay.set(1, vec![folder.clone()], vec![]);
+        let source = Source::Folder(folder.clone());
+        let going = Arc::new(Open::new(source, Arrangement::default(), overlay));
+        let _window = going.clone();
+        going.read_folder(&folder, &shown);
+        let none = going.check(&[], &nobody(), None).unwrap().unwrap();
+        assert_eq!((none.rows, none.newest, none.gone), (0, 0, vec![]));
     }
 
     /// A window that searches for names.
@@ -836,6 +1130,167 @@ mod tests {
         assert_eq!(window.check_later(list, &[]), None);
         service.change(|rows| rows.push(row(r"C:\Users\later", 1)));
         assert_eq!(window.check_later(list, &[]).unwrap().rows, 1);
+    }
+
+    #[test]
+    fn deleted_results_are_gone_before_the_service_knows() {
+        let folder = sandbox("lists-deleted");
+        fs::create_dir(folder.join("inner")).unwrap();
+        let names = ["a.txt", r"inner\b.txt", "c.txt", "d.txt"].map(|name| folder.join(name));
+        let known = names.iter().map(|path| {
+            fs::write(path, "").unwrap();
+            row(&path.display().to_string(), 1)
+        });
+        let known = known.chain([row(r"C:\Windows\e.txt", 1), row(r"C:\Windows\f.txt", 1)]);
+        let service = StandIn::start("lists-deleted", known.collect());
+        let mut window = Window::new(&service);
+        let list = window.search(".txt", BEST_FIRST, None).list;
+        window.check(list, &[]);
+        let overlay = window.lists.overlay.clone();
+
+        let going = vec![folder.join("inner"), r"C:\Windows\e.txt".into()];
+        // Another file takes the place of the last one
+        let new = vec![coming(names[3].clone())];
+        overlay.set(1, [&going[..], &names[3..]].concat(), new);
+        let news = window.check(list, &[6]).unwrap();
+        let found = news.found.unwrap();
+        assert_eq!((news.rows, news.places), (4, vec![Some(3)]));
+        assert_eq!((found.total, found.in_system_folders), (4, 1));
+        let without = ["a.txt", "c.txt", "d.txt", "f.txt"];
+        assert_eq!(window.names(list, 0, 9), without);
+        let is_pending = |row: Entry| row.is_pending;
+        let rows = window.lists.get(list).unwrap().rows(0, 9);
+        let rows: Vec<bool> = rows.into_iter().map(is_pending).collect();
+        assert_eq!(rows, [false, false, true, false]);
+        // Also in a new search
+        let opened = window.search(".txt", BEST_FIRST, None);
+        assert_eq!((opened.rows.len(), opened.overview.rows), (4, 4));
+
+        // The job didn't work out, and they are back where they were
+        overlay.end(1, vec![]);
+        assert_eq!(window.check(list, &[]).unwrap().rows, 5); // there never was an `e.txt`
+        let all = ["a.txt", "b.txt", "c.txt", "d.txt", "f.txt"];
+        assert_eq!(window.names(list, 0, 9), all);
+
+        overlay.set(2, going.clone(), vec![]);
+        fs::remove_dir_all(&going[0]).unwrap();
+        overlay.end(2, going.clone());
+        window.check_later(list, &[]);
+        assert_eq!(window.names(list, 0, 9), without);
+        // Somebody takes it out of the Recycle Bin
+        fs::create_dir(&going[0]).unwrap();
+        fs::write(&names[1], "").unwrap();
+        assert_eq!(window.check_later(list, &[]).unwrap().rows, 5);
+        assert_eq!(window.names(list, 0, 9), all);
+
+        // The service has had its time, so what it says counts again
+        overlay.wait(Duration::from_secs(4));
+        window.check_later(list, &[]);
+        assert_eq!(window.names(list, 0, 9), all);
+        overlay.wait(Duration::from_secs(1));
+        window.check_later(list, &[]);
+        assert_eq!(window.names(list, 4, 9), ["e.txt", "f.txt"]);
+    }
+
+    #[test]
+    fn deleted_results_stay_away_without_the_service() {
+        let folder = sandbox("lists-deleted-walk");
+        let paths = ["a.txt", "b.txt"].map(|name| folder.join(name));
+        let known = paths.each_ref().map(|path| {
+            fs::write(path, "").unwrap();
+            row(&path.display().to_string(), 1)
+        });
+        let service = StandIn::start("lists-deleted-walk", known.to_vec());
+        let mut window = Window::new(&service);
+        window.folder = folder;
+        let before = window.search(".txt", BEST_FIRST, None).list;
+        drop(service);
+        // The app remembers for a minute what it has seen in the folder
+        assert_eq!(window.walk(".txt"), ["a.txt", "b.txt"]);
+        let after = window.search(".txt", BEST_FIRST, None).list;
+
+        let overlay = window.lists.overlay.clone();
+        let going = vec![paths[0].clone()];
+        overlay.set(1, going.clone(), vec![]);
+        for list in [before, after] {
+            assert_eq!(window.check_later(list, &[]).unwrap().gone, [1]);
+        }
+        fs::remove_file(&paths[0]).unwrap();
+        overlay.end(1, going);
+        overlay.wait(Duration::from_secs(50));
+        for list in [before, after] {
+            window.check_later(list, &[]);
+            assert_eq!(window.names(list, 0, 9), ["b.txt"]);
+        }
+        let list = window.search(".txt", BEST_FIRST, None).list;
+        assert_eq!(window.names(list, 0, 9), ["b.txt"]);
+    }
+
+    #[test]
+    fn selected_results_have_their_whole_path() {
+        let names = [r"C:\Windows\a.txt", r"C:\Users\b.txt", r"C:\Users\c.txt"];
+        let service = StandIn::start("lists-chosen", names.map(|name| row(name, 1)).to_vec());
+        let mut window = Window::new(&service);
+        let list = window.search(".txt", BEST_FIRST, None).list;
+        let all = Some(AllBut {
+            until: 3,
+            except: vec![2],
+        });
+        let rows = Rows {
+            list,
+            ids: vec![],
+            all,
+        };
+        let expected = [(names[1], false), (names[0], true)];
+        let chosen = expected.map(|(path, in_system_folder)| Chosen {
+            path: path.into(),
+            in_system_folder,
+        });
+        assert_eq!(window.lists.chosen(&rows), chosen);
+        let open = window.lists.get(list).unwrap();
+        let first = open.chosen_rows(&rows, 1).remove(0);
+        assert_eq!(
+            (&*first.item.path, first.item.marks),
+            (names[1], vec![(1, 5)])
+        );
+        // A new file is not selected, and one that goes away isn't any more
+        service.change(|rows| rows.insert(0, row(r"C:\Users\new.txt", 1)));
+        window.lists.overlay.set(1, vec![names[0].into()], vec![]);
+        window.check_later(list, &[]);
+        assert_eq!(window.lists.chosen(&rows), chosen[..1]);
+        window.lists.overlay.set(1, vec![], vec![]);
+        let closed = Rows { list: 99, ..rows };
+        assert_eq!(window.lists.chosen(&closed), []);
+    }
+
+    #[test]
+    fn results_with_the_same_name_are_all_found() {
+        let names = [r"C:\Windows\a.txt", r"C:\Users\b.txt", r"C:\Users\a.txt"];
+        let service = StandIn::start("lists-find", names.map(|name| row(name, 1)).to_vec());
+        let mut window = Window::new(&service);
+        let list = window.search(".txt", BEST_FIRST, None).list;
+        let open = window.lists.get(list).unwrap();
+        let find = |name: &str| lock(&open.now).list.find(&[name.to_owned()]);
+        assert_eq!(find("a.txt"), [(2, 1), (3, 2)]);
+        assert_eq!([find(names[2]), find("txt"), find("A.txt")], [[]; 3]);
+
+        let paths = |ids: &[u32], most| {
+            let ids = ids.to_vec();
+            let rows = open.chosen_rows(
+                &Rows {
+                    list,
+                    ids,
+                    all: None,
+                },
+                most,
+            );
+            let paths = rows.into_iter().map(|row| row.item.path);
+            paths.collect::<Vec<_>>()
+        };
+        // From top to bottom, whatever was selected first
+        assert_eq!(paths(&[3, 2], 9), [names[2], names[0]]);
+        assert_eq!(paths(&[3, 2, 1], 2), [names[1], names[2]]);
+        assert_eq!(paths(&[3, 2], 0), [""; 0]);
     }
 
     #[test]

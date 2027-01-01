@@ -318,6 +318,8 @@ fn named(row: Row, in_system_folder: bool, folders: Option<&Folders>) -> Named {
             name: row.path,
         },
         in_system_folder,
+        is_going: false,
+        is_pending: false,
     }
 }
 
