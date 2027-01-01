@@ -1,7 +1,9 @@
 //! What is in a folder, and the order that Explorer puts it in.
 
 use std::{
-    fs, io,
+    ffi::{OsStr, OsString},
+    fs::{self, Metadata},
+    io,
     os::windows::fs::MetadataExt,
     path::{Component, Path, PathBuf},
 };
@@ -29,6 +31,16 @@ pub struct Listed {
 }
 
 impl Listed {
+    fn new(name: &OsStr, data: &Metadata) -> Self {
+        Self {
+            name: name.to_string_lossy().into_owned(),
+            attributes: data.file_attributes(),
+            is_link: data.file_type().is_symlink(),
+            size: data.file_size(),
+            modified: data.last_write_time(),
+        }
+    }
+
     pub fn is_folder(&self) -> bool {
         self.attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0
     }
@@ -40,15 +52,14 @@ pub fn read_folder(folder: &Path) -> io::Result<impl Iterator<Item = io::Result<
     let items = fs::read_dir(exactly(folder))?;
     Ok(items.map(|item| {
         let item = item?;
-        let data = item.metadata()?;
-        Ok(Listed {
-            name: item.file_name().to_string_lossy().into_owned(),
-            attributes: data.file_attributes(),
-            is_link: data.file_type().is_symlink(),
-            size: data.file_size(),
-            modified: data.last_write_time(),
-        })
+        Ok(Listed::new(&item.file_name(), &item.metadata()?))
     }))
+}
+
+/// The same for one file or folder. Of a link it says what the link is, and not where it leads to.
+pub fn details(path: &Path) -> io::Result<Listed> {
+    let data = fs::symlink_metadata(exactly(path))?;
+    Ok(Listed::new(path.file_name().unwrap_or_default(), &data))
 }
 
 /// Another date than before means that something was made, renamed or deleted in the folder. Asking
@@ -60,7 +71,10 @@ pub fn folder_date(folder: &Path) -> io::Result<u64> {
 
 /// The form of a path that Windows takes as it is, for long paths and names such as `nul`.
 pub(crate) fn exactly(path: &Path) -> PathBuf {
-    PathBuf::from(format!(r"\\?\{}", path.display()))
+    let mut exact = OsString::from(r"\\?\");
+    // Not as text, because a name can hold half of an emoji. That would become another name
+    exact.push(path);
+    exact.into()
 }
 
 /// The full path with every name as it is written on the disk, so `c:\users` becomes `C:\Users`.
@@ -117,7 +131,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::{sandbox, shell::on_shell_thread};
+    use crate::{sandbox, shell::on_shell_thread, testing::junction};
 
     fn names(folder: &Path) -> Vec<String> {
         let items = read_folder(folder).unwrap();
@@ -142,8 +156,19 @@ mod tests {
         assert!(nul.size == 4 && !nul.is_folder() && !nul.is_link);
         assert!(nul.modified > 0);
 
-        let missing = read_folder(&folder.join("missing")).err().unwrap();
-        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        // One file on its own says the same as the list, and a link isn't followed
+        junction(&deep.join("link"), &folder);
+        for item in read_folder(&deep).unwrap().flatten() {
+            assert_eq!(details(&deep.join(&item.name)).unwrap(), item);
+        }
+        assert!(details(&deep.join("link")).unwrap().is_link);
+
+        for missing in [
+            read_folder(&folder.join("missing")).err().unwrap(),
+            details(&folder.join("missing")).unwrap_err(),
+        ] {
+            assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        }
     }
 
     #[test]
@@ -167,7 +192,8 @@ mod tests {
 
     #[test]
     fn a_typed_path_gets_the_names_that_are_on_the_disk() {
-        let folder = sandbox("written").join("Økonomi").join("Skat 2025");
+        let top = sandbox("written");
+        let folder = top.join("Økonomi").join("Skat 2025");
         fs::create_dir_all(&folder).unwrap();
         let typed = folder.display().to_string().replace('\\', "/");
         let typed = typed.to_lowercase() + "/../SKAT 2025/";

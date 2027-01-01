@@ -2,8 +2,9 @@
 //! for its own folders. All of these can take a while, so never call them on the main thread.
 
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs, io,
+    os::windows::ffi::OsStringExt,
     path::{Path, PathBuf},
     thread,
 };
@@ -18,26 +19,30 @@ use windows::{
                 CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile,
                 STGM_READ,
             },
+            Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW},
             Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject},
         },
         UI::{
             Shell::{
-                FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, IKnownFolderManager,
-                IShellLinkW, KF_FLAG_DEFAULT, KnownFolderManager, SEE_MASK_FLAG_NO_UI,
-                SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, SHELLFLAGSTATE,
-                SHFILEINFOW, SHGFI_DISPLAYNAME, SHGetFileInfoW, SHGetKnownFolderPath,
-                SHGetSettings, SSF_SHOWALLOBJECTS, ShellExecuteExW, ShellLink,
+                FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_LocalAppData,
+                FOLDERID_System, IKnownFolderManager, IShellItem, IShellLinkW, KF_FLAG_DEFAULT,
+                KnownFolderManager, OAIF_ALLOW_REGISTRATION, OAIF_EXEC, OPENASINFO,
+                SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+                SHELLFLAGSTATE, SHFILEINFOW, SHGFI_DISPLAYNAME, SHGetFileInfoW,
+                SHGetKnownFolderPath, SHGetSettings, SHOP_FILEPATH, SHObjectProperties,
+                SHOpenWithDialog, SIGDN_FILESYSPATH, SSF_SHOWALLOBJECTS, ShellExecuteExW,
+                ShellLink,
             },
             WindowsAndMessaging::{SHOW_WINDOW_CMD, SW_HIDE, SW_SHOWNORMAL},
         },
     },
-    core::{GUID, HSTRING, Interface, PCWSTR},
+    core::{GUID, HSTRING, Interface, PCWSTR, w},
 };
 
-use crate::folder::exactly;
+use crate::{engine::owner, folder::exactly, look::fits};
 
 /// The longest path that every program understands.
-const LONGEST: usize = 259;
+pub(crate) const LONGEST: usize = 259;
 
 #[derive(Debug, thiserror::Error)]
 pub enum OpenError {
@@ -66,11 +71,16 @@ pub fn open(path: &Path) -> Result<Option<PathBuf>, OpenError> {
         let _ = unsafe { CloseHandle(process) };
         Ok(())
     });
-    let opened = unless_cancelled(opened).map_err(|error| match path.as_os_str().len() {
+    unless_cancelled(opened).map_err(|error| unless_too_long(path, error))?;
+    Ok(None)
+}
+
+/// Windows says all kinds of things about a path that is too long.
+fn unless_too_long(path: &Path, error: io::Error) -> OpenError {
+    match path.as_os_str().len() {
         0..=LONGEST => error.into(),
         _ => OpenError::TooLong,
-    });
-    opened.map(|()| None)
+    }
 }
 
 /// The folder that a shortcut leads to, or nothing for everything else.
@@ -102,6 +112,90 @@ pub fn open_in_explorer(place: &str) -> io::Result<()> {
         let _ = unsafe { CloseHandle(process) };
         Ok(())
     })
+}
+
+/// Shows Windows' question with which program to open a file, and opens it. This waits for the answer.
+pub fn open_with(path: &Path) -> Result<(), OpenError> {
+    check_exactly(path)?;
+    let file = HSTRING::from(path);
+    let asked = on_shell_thread(|| {
+        let info = OPENASINFO {
+            pcszFile: PCWSTR(file.as_ptr()),
+            pcszClass: PCWSTR::null(),
+            oaifInFlags: OAIF_ALLOW_REGISTRATION | OAIF_EXEC,
+        };
+        // SAFETY: the path ends with a zero, and lives until the call is over.
+        unsafe { SHOpenWithDialog(Some(owner()), &info) }
+    });
+    Ok(unless_cancelled(asked)?)
+}
+
+/// Shows the window with the size, the dates and the permissions of a file. It has a thread of its
+/// own, so it stays when this one is gone.
+pub fn show_properties(path: &Path) -> Result<(), OpenError> {
+    check_exactly(path)?;
+    let file = HSTRING::from(path);
+    on_shell_thread(|| {
+        // SAFETY: the path ends with a zero, and lives until the call is over.
+        unsafe { SHObjectProperties(Some(owner()), SHOP_FILEPATH, &file, None) }.ok()
+    })?;
+    Ok(())
+}
+
+/// Opens Windows Terminal in a folder, or PowerShell when there is no Terminal.
+pub fn open_terminal(folder: &Path) -> Result<(), OpenError> {
+    // With the whole path, or Windows would first look for a program with that name in the folder
+    let apps = known_folder(&FOLDERID_LocalAppData).unwrap_or_default();
+    let terminal = apps.join(r"Microsoft\WindowsApps\wt.exe");
+    if fs::symlink_metadata(&terminal).is_ok() {
+        return start_in(folder, &terminal, "-d .");
+    }
+    let system = known_folder(&FOLDERID_System).unwrap_or_default();
+    start_in(
+        folder,
+        &system.join(r"WindowsPowerShell\v1.0\powershell.exe"),
+        "",
+    )
+}
+
+/// Whether Visual Studio Code is installed.
+pub fn has_code() -> bool {
+    code().is_some()
+}
+
+pub fn open_code(folder: &Path) -> Result<(), OpenError> {
+    start_in(folder, &code().ok_or(OpenError::Gone)?, ".")
+}
+
+fn code() -> Option<PathBuf> {
+    let key = w!(r"Software\Microsoft\Windows\CurrentVersion\App Paths\Code.exe");
+    let paths = [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE]
+        .into_iter()
+        .filter_map(|top| {
+            let mut path = [0_u16; 1024];
+            let mut size = size_of_val(&path) as u32;
+            let room = Some(path.as_mut_ptr().cast());
+            // SAFETY: the key ends with a zero, and the call gets the size of `path` with it.
+            let read =
+                unsafe { RegGetValueW(top, key, None, RRF_RT_REG_SZ, None, room, Some(&mut size)) };
+            read.is_ok()
+                .then(|| PathBuf::from(text(&path).trim_matches('"')))
+        });
+    paths.into_iter().find(|path| path.is_file())
+}
+
+/// The path of the folder never becomes a part of `arguments`. Terminal would read a `;` in it as
+/// the start of the next command.
+fn start_in(folder: &Path, program: &Path, arguments: &str) -> Result<(), OpenError> {
+    check_exactly(folder)?;
+    let show = if cfg!(test) { SW_HIDE } else { SW_SHOWNORMAL };
+    on_shell_thread(|| {
+        let process = execute(program.as_ref(), None, arguments, folder, show)?;
+        // SAFETY: the handle was made just now and isn't used after this.
+        let _ = unsafe { CloseHandle(process) };
+        Ok(())
+    })?;
+    Ok(())
 }
 
 /// Runs one of our own programs without a window, after Windows has asked for admin rights.
@@ -151,6 +245,17 @@ fn check(path: &Path) -> Result<(), OpenError> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Err(OpenError::Gone),
         other => Ok(other.map(|_| ())?),
     }
+}
+
+/// Also refuses what Windows would change into the path of something else, without saying so. A
+/// program would start in another folder.
+fn check_exactly(path: &Path) -> Result<(), OpenError> {
+    check(path)?;
+    if !fits(path) {
+        let bad_name = io::Error::from(io::ErrorKind::InvalidFilename);
+        return Err(unless_too_long(path, bad_name));
+    }
+    Ok(())
 }
 
 fn execute(
@@ -226,6 +331,17 @@ pub fn shown_folders() -> io::Result<Vec<ShownFolder>> {
     })
 }
 
+/// Where an item is on the disk. Only for a shell thread.
+pub(crate) fn path_of(item: &IShellItem) -> Option<PathBuf> {
+    // SAFETY: Windows made the text, and it is given back right after it was copied.
+    unsafe {
+        let path = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let copy = OsString::from_wide(path.as_wide());
+        CoTaskMemFree(Some(path.0.cast()));
+        Some(copy.into())
+    }
+}
+
 fn known_folder(id: &GUID) -> Option<PathBuf> {
     // SAFETY: Windows made the text, and it is given back right after it was copied.
     unsafe {
@@ -250,7 +366,7 @@ pub fn explorer_shows_hidden_files() -> bool {
 }
 
 /// Everything before the first zero.
-fn text(units: &[u16]) -> String {
+pub(crate) fn text(units: &[u16]) -> String {
     let end = units.iter().position(|unit| *unit == 0);
     String::from_utf16_lossy(&units[..end.unwrap_or(units.len())])
 }
@@ -299,7 +415,7 @@ pub(crate) fn on_shell_thread<T: Send>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sandbox;
+    use crate::testing::{long_name, sandbox};
 
     fn program(path: &Path) {
         fs::create_dir_all(exactly(path.parent().unwrap())).unwrap();
@@ -395,10 +511,10 @@ mod tests {
 
     #[test]
     fn waits_for_a_program_and_says_when_it_failed() {
-        let script = sandbox("ends").join("end.cmd");
+        let folder = sandbox("ends");
+        let script = folder.join("end.cmd");
         fs::write(&script, "exit %1").unwrap();
-        let folder = script.parent().unwrap();
-        let run = |code| run_and_wait(&script, None, code, folder);
+        let run = |code| run_and_wait(&script, None, code, &folder);
         assert!(run("0").is_ok());
         assert_eq!(run("7").unwrap_err().to_string(), "it ended with code 7");
     }
@@ -412,5 +528,53 @@ mod tests {
         let shown = folders.iter().find(|folder| folder.path == documents);
         assert_ne!(shown.unwrap().name, "Documents");
         assert!(folders.iter().all(|folder| folder.path.is_dir()));
+    }
+
+    /// Starts a script in the folder, and gives back where it ran and with which arguments.
+    fn started_in(folder: &Path, arguments: &str) -> Result<String, OpenError> {
+        let place = sandbox("starts");
+        let (script, answer) = (place.join("script.cmd"), place.join("answer.txt"));
+        // The letters that `cd` prints depend on the language of Windows, unless they are set
+        let lines = "@chcp 65001 >nul\r\n@(cd & echo %*)>\"%~dp0part.txt\"\r\n";
+        let done = "@ren \"%~dp0part.txt\" answer.txt\r\n";
+        fs::write(&script, format!("{lines}{done}")).unwrap();
+        start_in(folder, &script, arguments)?;
+        for _ in 0..500 {
+            if let Ok(answer) = fs::read_to_string(&answer) {
+                return Ok(answer);
+            }
+            thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("the script didn't run");
+    }
+
+    #[test]
+    fn programs_start_in_the_folder_and_never_hear_its_name() {
+        let sandbox = sandbox("start");
+        let top = &long_name(&sandbox);
+        let long = "x".repeat(258 - top.as_os_str().len() - 1);
+        for name in ["a; calc", "a & calc", "%TEMP%", "Økonomi", "-d", &long] {
+            let folder = top.join(name);
+            fs::create_dir(exactly(&folder)).unwrap();
+            let answer = started_in(&folder, "-d .").unwrap();
+            let folder = folder.display().to_string();
+            assert!(answer.lines().eq([folder.as_str(), "-d ."]), "{answer}");
+        }
+
+        let (long, gone) = (
+            top.join("x".repeat(200)).join("y".repeat(100)),
+            top.join("gone"),
+        );
+        fs::create_dir_all(exactly(&long)).unwrap();
+        fs::create_dir(exactly(&top.join("dot."))).unwrap();
+        assert!(matches!(started_in(&long, ""), Err(OpenError::TooLong)));
+        assert!(matches!(
+            started_in(&top.join("dot."), ""),
+            Err(OpenError::Windows(_))
+        ));
+        assert!(matches!(started_in(&gone, ""), Err(OpenError::Gone)));
+        for open in [open_with, show_properties, open_terminal] {
+            assert!(matches!(open(&gone), Err(OpenError::Gone)));
+        }
     }
 }

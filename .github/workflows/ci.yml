@@ -29,7 +29,8 @@ jobs:
       - run: npm run check
 
   # Beside the other job, so a pull request waits for the longest of the two and not for both.
-  # This machine runs as administrator, so it can make a virtual drive and read its file table.
+  # This machine runs as administrator, so it can make virtual drives, read a file table and fill a
+  # drive up.
   trust:
     runs-on: windows-latest
     timeout-minutes: 30
@@ -41,4 +42,4 @@ jobs:
             ~/.cargo/registry
             target
           key: trust-${{ hashFiles('Cargo.lock') }}
-      - run: cargo test -p klarsyn-service -- --ignored --nocapture
+      - run: cargo test -p klarsyn-service -p klarsyn-winfs -- --ignored --nocapture
